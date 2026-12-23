@@ -1,0 +1,48 @@
+cabal-version: 3.0
+name: eukhe-rex
+version: 0.1.0.0
+synopsis: Rex-native GUI frontend for Eukhe
+description: A standalone Haskell GUI frontend for Eukhe running in Rex panes.
+license: MIT
+license-file: LICENSE
+author: gildrb
+maintainer: gildrb
+build-type: Simple
+
+common warnings
+  ghc-options: -Wall -Wno-deprecations
+
+library
+  import: warnings
+  hs-source-dirs: src
+  exposed-modules:
+      EukheRex.App
+      EukheRex.Json
+      EukheRex.Rex
+      EukheRex.Rpc
+      EukheRex.Term
+  build-depends:
+      base >=4.14 && <5
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , parsec
+    , process
+    , stm
+    , text
+    , time
+    , unix
+  default-language: Haskell2010
+
+executable eukhe-rex
+  import: warnings
+  main-is: Main.hs
+  hs-source-dirs: app
+  build-depends:
+      base >=4.14 && <5
+    , directory
+    , eukhe-rex
+    , stm
+  ghc-options: -threaded -rtsopts -with-rtsopts=-N -O2
+  default-language: Haskell2010
