@@ -74,7 +74,12 @@ Inside Rex (`REX_SESSION` and `REX_BLOCK` set), eukhe-rex calls
 `rex api call session.new_split` to create a right-hand **Eukhe context** split.
 The helper pane (`eukhe-rex pane --frame PATH`) polls an ANSI frame file written
 by the main process and closes about one second after the chat exits. Outside
-Rex the same sidebar renders inside the main pane.
+Rex the same sidebar renders inside the main pane when the pane is wide enough.
+
+The renderer adapts to narrow and short panes, waits for a real terminal size,
+redraws on resize, and reports working/idle/done/error state through the
+[Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)
+(OSC 7501) so Rex can show activity in session and tab chrome.
 
 `rex/eukhe.lua` carries the Rex palette actions (`eukhe_open`, `eukhe_attach`,
 `eukhe_context`, `eukhe_model`, `eukhe_commands`, `eukhe_prompt`). Install it

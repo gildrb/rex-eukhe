@@ -1,15 +1,16 @@
 module Main (main) where
 
 import Control.Concurrent.STM (TQueue, atomically, newTQueueIO, orElse, readTQueue)
-import Control.Exception (finally)
+import Control.Exception (IOException, finally, try)
 import Control.Monad (when)
+import Data.Maybe (fromMaybe)
 import System.Directory (getCurrentDirectory)
 import System.Environment (getArgs, getProgName)
 import System.Timeout (timeout)
 
 import EukheRex.App
 import EukheRex.Model (App(..), newApp)
-import EukheRex.Render (renderScreen, sidebarLines)
+import EukheRex.Render (programStatusReport, renderScreen, sidebarLines)
 import EukheRex.Rex
 import EukheRex.Rpc
 import EukheRex.Term
@@ -45,38 +46,43 @@ runApp args = do
   keys <- newTQueueIO
   startKeyReader keys
   let app0 = newApp rpc cwd
-  (withUiTerminal (\_ -> loop keys rpc rex app0 >> pure ())) `finally` cleanup rpc rex
+  (withUiTerminal (\_ -> loop keys rpc rex Nothing Nothing app0 >> pure ())) `finally` cleanup rpc rex
 
 cleanup :: Rpc -> Rex -> IO ()
 cleanup rpc rex = do
+  _ <- try (writeOut "\ESC]7501;state=clear:app=eukhe-rex\ESC\\") :: IO (Either IOException ())
   closeRex rex
   stopRpc rpc
 
-loop :: TQueue Key -> Rpc -> Rex -> App -> IO App
-loop keys rpc rex app = do
-  let clean = if appDirty app then app { appDirty = False } else app
-  when (appDirty app) (renderApp app rex)
-  if appQuit app
+loop :: TQueue Key -> Rpc -> Rex -> Maybe Size -> Maybe String -> App -> IO App
+loop keys rpc rex lastSize lastStatus app = do
+  maybeSize <- querySize
+  let size = fromMaybe (Size 24 80) maybeSize
+      resized = Just size /= lastSize
+      status = programStatusReport app
+  when (Just status /= lastStatus) $ writeOut ("\ESC]7501;" ++ status ++ "\ESC\\")
+  when (appDirty app || resized) (renderApp app rex size)
+  let clean = app { appDirty = False }
+  if appQuit clean
     then pure clean
     else do
       mEvent <- timeout 100000 $ atomically $
         (Left <$> readTQueue keys) `orElse` (Right <$> readTQueue (rpcEvents rpc))
       case mEvent of
-        Nothing -> loop keys rpc rex clean
+        Nothing -> loop keys rpc rex (Just size) (Just status) clean
         Just (Left key) -> do
           app' <- handleKey clean key
-          loop keys rpc rex app' { appDirty = True }
+          loop keys rpc rex (Just size) (Just status) app' { appDirty = True }
         Just (Right Nothing) -> do
           let app' = clean { appQuit = True, appNote = Just "backend disconnected", appDirty = True }
-          renderApp app' rex
+          renderApp app' rex size
           pure app'
         Just (Right (Just frame)) -> do
           app' <- applyRpcFrame clean frame
-          loop keys rpc rex app' { appDirty = True }
+          loop keys rpc rex (Just size) (Just status) app' { appDirty = True }
 
-renderApp :: App -> Rex -> IO ()
-renderApp app rex = do
-  size <- getSize
+renderApp :: App -> Rex -> Size -> IO ()
+renderApp app rex size = do
   let external = rexActive rex
       rows = renderScreen app size external
   writeOut "\ESC[?2026h\ESC[0m"

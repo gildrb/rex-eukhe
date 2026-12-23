@@ -1,11 +1,15 @@
 module EukheRex.Render
   ( renderScreen
   , sidebarLines
+  , programStatusReport
   ) where
 
-import Data.Char (isSpace)
+import qualified Data.ByteString as BS
+import Data.Char (GeneralCategory(..), generalCategory, isControl, isSpace, ord)
 import Data.List (dropWhileEnd, isSuffixOf)
 import Data.Maybe (fromMaybe)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Text.Printf (printf)
 
 import EukheRex.Model
@@ -35,8 +39,8 @@ paint style text = ansi style ++ text ++ "\ESC[0m"
 
 renderScreen :: App -> Size -> Bool -> [String]
 renderScreen app size externalSidebar =
-  let rows = sizeRows size
-      cols = sizeCols size
+  let rows = max 1 (sizeRows size)
+      cols = max 1 (sizeCols size)
       (sideWidth, mainWidth) = layout cols externalSidebar
       mainLines = renderMain app mainWidth rows
       side = sideLines app sideWidth rows
@@ -46,7 +50,7 @@ renderScreen app size externalSidebar =
 
 layout :: Int -> Bool -> (Int, Int)
 layout cols externalSidebar
-  | externalSidebar || cols < 90 = (0, cols)
+  | externalSidebar || cols < 96 = (0, cols)
   | otherwise = (28, cols - 29)
 
 sideLines :: App -> Int -> Int -> [String]
@@ -131,56 +135,79 @@ contextPercent app
   | otherwise = appContextTokens app / appContextWindow app * 100
 
 renderMain :: App -> Int -> Int -> [String]
-renderMain app width height =
-  let dock = composerLines app width
-      transcriptHeight = max 1 (height - 3 - length dock)
+renderMain app width height
+  | width < 40 || height < 8 = renderCompact app width height
+  | otherwise =
+      let header = renderHeader app width
+          rule = paint SDim (replicate width '─')
+          status = renderStatus app width
+          dock = composerLines app width (height >= 16) (max 1 (height - 10))
+          maxBody = max 0 (height - 3)
+          fixedDock = take maxBody dock
+          transcriptHeight = max 0 (maxBody - length fixedDock)
+          transcript = renderTranscript app width transcriptHeight
+          overlay = maybe [] (\value -> renderOverlay app value width (max 1 transcriptHeight)) (appOverlay app)
+          body = overlay ++ drop (length overlay) transcript
+          content = header : rule : take transcriptHeight body ++ fixedDock ++ [status]
+      in take height (content ++ repeat (blankLine width))
+
+renderCompact :: App -> Int -> Int -> [String]
+renderCompact app width height =
+  let header = renderHeader app width
+      composer = compactComposer app width
+      transcriptHeight = max 0 (height - 2)
       transcript = renderTranscript app width transcriptHeight
-      overlay = maybe [] (\value -> renderOverlay app value width transcriptHeight) (appOverlay app)
-      body = overlay ++ drop (length overlay) transcript
-      header = renderHeader app width
-      rule = paint SDim (replicate width '─')
-      status = renderStatus app width
-      content = (header : rule : take transcriptHeight body) ++ dock ++ [status]
-  in take height (content ++ repeat (replicate width ' '))
+  in if height <= 1
+       then [header]
+       else take height (header : transcript ++ [composer] ++ repeat (blankLine width))
+
+blankLine :: Int -> String
+blankLine width = replicate width ' '
 
 renderHeader :: App -> Int -> String
 renderHeader app width =
-  let left = paint STitle " Eukhe" ++ paint SDim "  " ++ paint SBold (appModel app)
-      think = maybe "" (\level -> paint SDim (" · " ++ level)) (nonEmpty (appThinking app))
-      sess = maybe "" (\name -> paint SDim (" · " ++ name)) (nonEmptyText (appSessionName app))
-      right
+  let right
         | appStreaming app = paint SAccent "● working "
         | otherwise = paint SDim "○ idle "
-      base = clipAnsi (max 10 (width - length (stripAnsi right) - length (stripAnsi left) - 1)) (left ++ think ++ sess)
-      gap = max 1 (width - length (stripAnsi base) - length (stripAnsi right))
-  in clipAnsi width (base ++ replicate gap ' ' ++ right)
+      modelPart = if width < 40 || null (appModel app) then "" else paint SBold (" " ++ appModel app)
+      think = if width < 40 then "" else maybe "" (\level -> paint SDim (" · " ++ level)) (nonEmptyText (Just (appThinking app)))
+      sess = if width < 40 then "" else maybe "" (\name -> paint SDim (" · " ++ name)) (appSessionName app)
+      left = paint STitle " Eukhe" ++ modelPart ++ think ++ sess
+      room = max 0 (width - displayWidth right)
+      left' = clipAnsi room left
+      gap = max 1 (width - displayWidth left' - displayWidth right)
+  in if displayWidth left' + displayWidth right + 1 <= width
+       then left' ++ replicate gap ' ' ++ right
+       else clipAnsi width left'
 
 renderTranscript :: App -> Int -> Int -> [String]
-renderTranscript app width height =
-  case concatMap (renderEntry app width) (appEntries app) of
-    [] -> ["", paint SDim "  Start a conversation with Eukhe."]
-    entries ->
-      let total = length entries
-          scroll = min (max 0 (total - height)) (appScroll app)
-          start = max 0 (total - scroll - height)
-      in map (padTo width) (take height (drop start entries))
+renderTranscript app width height
+  | height <= 0 = []
+  | otherwise =
+      case concatMap (renderEntry app width) (appEntries app) of
+        [] -> ["", paint SDim "  Start a conversation with Eukhe."]
+        entries ->
+          let total = length entries
+              scroll = min (max 0 (total - height)) (appScroll app)
+              start = max 0 (total - scroll - height)
+          in map (padTo width) (take height (drop start entries))
 
 renderEntry :: App -> Int -> Entry -> [String]
 renderEntry app width entry =
   case entry of
     EUser text ->
-      paint SUser "  You" : map ("  " ++) (inlineStyled (width - 4) text) ++ [""]
+      paint SUser "  You" : map ("  " ++) (inlineStyled (max 1 (width - 4)) text) ++ [""]
     EAssistant blocks streaming err aborted ->
       assistantLines app width blocks streaming err aborted
     ETool tool ->
       toolLines width tool
     ENotice text ->
-      [paint SDim ("  · " ++ clip (max 10 (width - 4)) text), ""]
+      [paint SDim ("  · " ++ clip (max 1 (width - 4)) text), ""]
 
 assistantLines :: App -> Int -> [Block] -> Bool -> Maybe String -> Bool -> [String]
 assistantLines app width blocks streaming err aborted =
   let body = concatMap (renderBlock width) (filter (includeBlock app) blocks)
-      errLine = maybe [] (\message -> [paint SError ("  " ++ message)]) err
+      errLine = maybe [] (\message -> [paint SError ("  " ++ clip (max 1 (width - 4)) message)]) err
       abortLine = ["  (interrupted)" | aborted]
       streamLine = [paint SAccent "  ▍ streaming…" | streaming]
   in paint SAccent "  Eukhe" : body ++ errLine ++ abortLine ++ streamLine ++ [""]
@@ -193,11 +220,11 @@ renderBlock :: Int -> Block -> [String]
 renderBlock width block =
   case block of
     BThinking text ->
-      map (\line -> paint SDim ("  Thinking · " ++ line)) (take 6 (wrapPlain (width - 4) text))
+      map (\line -> paint SDim ("  Thinking · " ++ line)) (take 6 (wrapPlain (max 1 (width - 4)) text))
     BText text ->
       if all isSpace text
         then []
-        else map ("  " ++) (inlineStyled (width - 4) text)
+        else map ("  " ++) (inlineStyled (max 1 (width - 4)) text)
 
 toolLines :: Int -> Tool -> [String]
 toolLines width tool =
@@ -207,7 +234,7 @@ toolLines width tool =
         TSError -> paint SError "✗"
       argsLine = maybe "" (\args -> paint SDim (" " ++ clip 72 args)) (nonEmpty (toolArgs tool))
       headLine = "  " ++ glyph ++ " " ++ paint SBold (toolName tool) ++ argsLine
-      outputLines = map ("    " ++) (take 6 (wrapPlain (width - 6) (toolOutput tool)))
+      outputLines = map ("    " ++) (take 6 (wrapPlain (max 1 (width - 6)) (toolOutput tool)))
   in headLine : outputLines ++ [""]
 
 inlineStyled :: Int -> String -> [String]
@@ -240,35 +267,47 @@ styleParagraph width line =
     trimmed@('#' : _) -> map (paint SBold . paint SAccent) (wrapPlain width trimmed)
     trimmed -> wrapPlain width trimmed
 
-composerLines :: App -> Int -> [String]
-composerLines app width =
-  let inner = max 10 (width - 4)
-      (before, after) = splitAt (appCursor app) (appDraft app)
-      wrapped = wrapPlain inner (before ++ "▌" ++ after)
-      burst = [paint SWarning "  working… type to steer, Ctrl+C to abort" | appStreaming app]
-      note = maybe [] (\message -> [paint SDim ("  " ++ clip (max 10 inner) message)]) (appNote app)
-      border = replicate (max 4 (width - 5)) '─'
-      top = paint SDim ("  ┌" ++ border)
-      bottom = paint SDim ("  └" ++ border)
-      draftLines = map (\line -> paint SDim "  │ " ++ line) wrapped
-      hint = paint SDim "  Enter send · Ctrl+J newline · Ctrl+O thinking · /help commands · PgUp/PgDn scroll"
-  in burst ++ [top] ++ draftLines ++ [bottom] ++ note ++ [hint]
+composerLines :: App -> Int -> Bool -> Int -> [String]
+composerLines app width showHint maxDraftLines =
+  let inner = max 10 (width - 6)
+      draftLines = take maxDraftLines (wrapPlain inner (withCursor app))
+      border = replicate (max 0 (width - 4)) '─'
+      top = paint SDim ("  ┌" ++ border ++ "┐")
+      bottom = paint SDim ("  └" ++ border ++ "┘")
+      boxLine line = paint SDim "  │ " ++ padTo inner (clipAnsi inner line) ++ paint SDim " │"
+      burst = [paint SWarning ("  " ++ clip (max 1 (width - 2)) "working… type to steer, Ctrl+C to abort") | appStreaming app]
+      note = maybe [] (\message -> [paint SDim ("  " ++ clip (max 1 (width - 2)) message)]) (appNote app)
+      hintText = if width < 75 then "Enter send · Ctrl+J newline · /help commands" else "Enter send · Ctrl+J newline · Ctrl+O thinking · /help commands · PgUp/PgDn scroll"
+      hint = [paint SDim ("  " ++ clip (max 1 (width - 2)) hintText) | showHint]
+  in burst ++ [top] ++ map boxLine draftLines ++ [bottom] ++ note ++ hint
+
+compactComposer :: App -> Int -> String
+compactComposer app width =
+  let inner = max 1 (width - 2)
+      (line, _) = takeDisplay inner (withCursor app)
+  in paint SAccent "› " ++ clipAnsi inner line
+
+withCursor :: App -> String
+withCursor app =
+  let (before, after) = splitAt (appCursor app) (appDraft app)
+  in before ++ "▌" ++ after
 
 renderOverlay :: App -> Overlay -> Int -> Int -> [String]
-renderOverlay app overlay width height =
-  let boxWidth = min (width - 4) 66
-      (title, body) = overlayContent app overlay
-      boxHeight = min (height - 2) (max 6 (length body + 2))
-      visible = take (boxHeight - 2) body
-      borderTop = "┌─ " ++ paint SBold title ++ " " ++ replicate (max 0 (boxWidth - length title - 6)) '─' ++ "┐"
-      borderBottom = "└" ++ replicate (boxWidth - 2) '─' ++ "┘"
-      innerLines = map (\line -> "│ " ++ padTo (boxWidth - 4) (clipAnsi (boxWidth - 4) line) ++ " │") visible
-      blank = "│ " ++ replicate (boxWidth - 4) ' ' ++ " │"
-      paddedBody = innerLines ++ replicate (max 0 (boxHeight - 2 - length innerLines)) blank
-      box = borderTop : paddedBody ++ [borderBottom]
-      leftPad = replicate (max 0 ((width - boxWidth) `div` 2)) ' '
-      topPad = replicate (max 0 ((height - length box) `div` 2)) ""
-  in topPad ++ map (leftPad ++) box
+renderOverlay app overlay width height
+  | width <= 4 || height <= 2 = []
+  | otherwise =
+      let boxWidth = max 4 (min (width - 4) 66)
+          (title, body) = overlayContent app overlay
+          visible = take (max 0 (height - 2)) body
+          borderCount = max 0 (boxWidth - displayWidth title - 5)
+          borderTop = clipAnsi boxWidth ("┌─ " ++ paint SBold title ++ " " ++ replicate borderCount '─' ++ "┐")
+          borderBottom = "└" ++ replicate (max 0 (boxWidth - 2)) '─' ++ "┘"
+          innerWidth = max 0 (boxWidth - 4)
+          innerLines = map (\line -> "│ " ++ padTo innerWidth (clipAnsi innerWidth line) ++ " │") visible
+          blank = "│ " ++ replicate innerWidth ' ' ++ " │"
+          box = borderTop : innerLines ++ replicate (max 0 (height - 2 - length innerLines)) blank ++ [borderBottom]
+          leftPad = replicate (max 0 ((width - boxWidth) `div` 2)) ' '
+      in map (leftPad ++) box
 
 overlayContent :: App -> Overlay -> (String, [String])
 overlayContent app overlay =
@@ -324,13 +363,101 @@ renderStatus app width =
       right
         | appStreaming app = paint SAccent "streaming "
         | otherwise = paint SSuccess "ready "
-      room = max 10 (width - length (stripAnsi right))
+      room = max 0 (width - displayWidth right)
   in padTo width (clipAnsi room left ++ right)
 
-stripAnsi :: String -> String
-stripAnsi [] = []
-stripAnsi ('\ESC' : '[' : rest) = stripAnsi (drop 1 (dropWhile (/= 'm') rest))
-stripAnsi (char : rest) = char : stripAnsi rest
+-- Program Status Protocol (OSC 7501). Reports are key=value pairs with
+-- base64 UTF-8 text for free-form fields; a terminal that does not know the
+-- sequence ignores it. https://www.superlogical.com/rex/docs/build/program-status
+programStatusReport :: App -> String
+programStatusReport app
+  | appQuit app = "state=clear:app=eukhe-rex"
+  | appStreaming app = report "working" "Eukhe is working"
+  | otherwise =
+      case reverse (appEntries app) of
+        (EAssistant _ False (Just _) _ : _) -> report "error" "Eukhe stopped with an error"
+        (EAssistant _ False _ True : _) -> report "idle" "Waiting for your message"
+        (EAssistant _ False _ False : _) -> report "done" "Eukhe replied"
+        (EUser _ : _) -> report "working" "Eukhe is working"
+        (ETool tool : _) | toolStatus tool == TSRunning -> report "working" "Eukhe is using a tool"
+        _ -> report "idle" "Waiting for your message"
+  where
+    report state message = "state=" ++ state ++ ":app=eukhe-rex:msg=" ++ base64 message
+
+base64 :: String -> String
+base64 input = encode (map fromIntegral (BS.unpack (TE.encodeUtf8 (T.pack input)))) ""
+  where
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    encode [] acc = reverse acc
+    encode [a] acc =
+      reverse (b64 (a `div` 4) : b64 ((a `mod` 4) * 16) : '=' : '=' : acc)
+    encode [a, b] acc =
+      reverse
+        ( b64 (a `div` 4)
+            : b64 (((a `mod` 4) * 16) + (b `div` 16))
+            : b64 ((b `mod` 16) * 4)
+            : '='
+            : acc
+        )
+    encode (a : b : c : rest) acc =
+      encode rest
+        ( b64 (c `mod` 64)
+            : b64 (((b `mod` 16) * 4) + (c `div` 64))
+            : b64 (((a `mod` 4) * 16) + (b `div` 16))
+            : b64 (a `div` 4)
+            : acc
+        )
+    b64 index = alphabet !! index
+
+-- Display width: ANSI escapes and combining marks take no cells; CJK and
+-- emoji take two. This keeps padding, wrapping and clipping aligned in every
+-- pane width instead of counting bytes or code points.
+displayWidth :: String -> Int
+displayWidth = go 0 False
+  where
+    go used _ [] = used
+    go used _ ('\ESC' : '[' : rest) =
+      let (_, after) = break (== 'm') rest
+      in case after of
+           [] -> used
+           (_ : more) -> go used False more
+    go used _ ('\ESC' : ']' : rest) =
+      let (_, after) = break (\char -> char == '\BEL' || char == '\ESC') rest
+      in case after of
+           [] -> used
+           ('\BEL' : more) -> go used False more
+           ('\ESC' : '\\' : more) -> go used False more
+           (_ : more) -> go used False more
+    go used previous (char : rest)
+      | isZwj char = go used True rest
+      | previous = go used False rest
+      | otherwise = go (used + charWidth char) False rest
+
+charWidth :: Char -> Int
+charWidth char
+  | isControl char = 0
+  | char `elem` ['\x200B', '\x200C', '\x200D', '\xFE0F'] = 0
+  | generalCategory char `elem` [NonSpacingMark, EnclosingMark, Format] = 0
+  | isWide char = 2
+  | otherwise = 1
+
+isZwj :: Char -> Bool
+isZwj = (== '\x200D')
+
+isWide :: Char -> Bool
+isWide char =
+  let code = ord char
+  in (code >= 0x1100 && code <= 0x115F)
+      || (code >= 0x2329 && code <= 0x232A)
+      || (code >= 0x2E80 && code <= 0xA4CF && code /= 0x303F)
+      || (code >= 0xAC00 && code <= 0xD7A3)
+      || (code >= 0xF900 && code <= 0xFAFF)
+      || (code >= 0xFE10 && code <= 0xFE19)
+      || (code >= 0xFE30 && code <= 0xFE6F)
+      || (code >= 0xFF00 && code <= 0xFF60)
+      || (code >= 0xFFE0 && code <= 0xFFE6)
+      || (code >= 0x1F300 && code <= 0x1FAFF)
+      || (code >= 0x20000 && code <= 0x3FFFD)
 
 clipAnsi :: Int -> String -> String
 clipAnsi width input
@@ -340,14 +467,18 @@ clipAnsi width input
     go _ [] = []
     go used ('\ESC' : '[' : rest) =
       let (escapeParams, after) = break (== 'm') rest
-      in "\ESC[" ++ escapeParams ++ "m" ++ go used (drop 1 after)
+      in "\ESC[" ++ escapeParams ++ "m" ++ case after of
+           [] -> []
+           (_ : more) -> go used more
     go used (char : rest)
       | used >= width = []
-      | otherwise = char : go (used + 1) rest
+      | otherwise =
+          let next = used + charWidth char
+          in if next > width then [] else char : go next rest
 
 padTo :: Int -> String -> String
 padTo width input =
-  let padding = width - length (stripAnsi input)
+  let padding = width - displayWidth input
   in if padding <= 0 then clipAnsi width input else input ++ replicate padding ' '
 
 wrapPlain :: Int -> String -> [String]
@@ -365,8 +496,8 @@ wrapLine width line =
 
 takeUpTo :: Int -> String -> (String, String)
 takeUpTo width input =
-  case splitAt width input of
-    (_, []) -> (input, "")
+  case takeDisplay width input of
+    (chunk, []) -> (chunk, [])
     (chunk, rest) ->
       let (beforeSpace, afterSpace) = break (== ' ') (reverse chunk)
       in case afterSpace of
@@ -374,14 +505,24 @@ takeUpTo width input =
              (reverse beforeSpace, dropWhile (== ' ') (drop (length beforeSpace + 1) input))
            _ -> (chunk, rest)
 
+takeDisplay :: Int -> String -> (String, String)
+takeDisplay width input = go 0 [] input
+  where
+    go _ acc [] = (reverse acc, [])
+    go used acc (char : rest)
+      | used + charWidth char > width = (reverse acc, char : rest)
+      | otherwise = go (used + charWidth char) (char : acc) rest
+
 trim :: String -> String
 trim = dropWhileEnd isSpace . dropWhile isSpace
 
 clip :: Int -> String -> String
 clip limit input
   | limit <= 0 = ""
-  | length input <= limit = input
-  | otherwise = take (limit - 1) input ++ "…"
+  | displayWidth input <= limit = input
+  | otherwise =
+      let (chunk, _) = takeDisplay (max 0 (limit - 1)) input
+      in chunk ++ "…"
 
 fmtCount :: Int -> String
 fmtCount count =

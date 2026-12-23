@@ -4,7 +4,7 @@ module EukheRex.Term
   ( Key(..)
   , Size(..)
   , withUiTerminal
-  , getSize
+  , querySize
   , startKeyReader
   , writeOut
   , flushOut
@@ -22,6 +22,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
 import Foreign
 import Foreign.C.Types
+import System.Environment (lookupEnv)
 import System.IO
 import System.Posix.IO (stdInput, fdRead)
 import System.Process
@@ -73,19 +74,55 @@ tiocgwinsz :: CULong
 tiocgwinsz = 0x5413
 #endif
 
-getSize :: IO Size
-getSize = do
-  alloca $ \ptr -> do
-    rc <- c_ioctl 1 tiocgwinsz ptr
-    if rc == 0
-      then do
-        WinSize r c _ _ <- peek ptr
-        pure (Size (max 4 (fromIntegral r)) (max 20 (fromIntegral c)))
-      else pure (Size 24 80)
+querySize :: IO (Maybe Size)
+querySize = do
+  fromIoctl <- queryIoctl
+  case fromIoctl of
+    Just size -> pure (Just size)
+    Nothing -> do
+      fromStty <- queryStty
+      case fromStty of
+        Just size -> pure (Just size)
+        Nothing -> queryEnv
+
+queryIoctl :: IO (Maybe Size)
+queryIoctl = alloca $ \ptr -> do
+  rc <- c_ioctl 1 tiocgwinsz ptr
+  if rc == 0
+    then do
+      WinSize r c _ _ <- peek ptr
+      pure (positiveSize (fromIntegral r) (fromIntegral c))
+    else pure Nothing
+
+queryStty :: IO (Maybe Size)
+queryStty = do
+  text <- runStty ["size"]
+  case text of
+    Just output -> case words output of
+      [r, c] | [(rows, "")] <- reads r, [(cols, "")] <- reads c ->
+        pure (positiveSize rows cols)
+      _ -> pure Nothing
+    Nothing -> pure Nothing
+
+queryEnv :: IO (Maybe Size)
+queryEnv = do
+  maybeRows <- lookupEnv "LINES"
+  maybeCols <- lookupEnv "COLUMNS"
+  pure $ do
+    rowsText <- maybeRows
+    colsText <- maybeCols
+    case (reads rowsText, reads colsText) of
+      ([(rows, "")], [(cols, "")]) -> positiveSize rows cols
+      _ -> Nothing
+
+positiveSize :: Int -> Int -> Maybe Size
+positiveSize rows cols
+  | rows > 0 && cols > 0 = Just (Size rows cols)
+  | otherwise = Nothing
 
 runStty :: [String] -> IO (Maybe String)
 runStty args = do
-  (_, Just out, _, ph) <- createProcess (proc "stty" args) { std_in = Inherit, std_out = CreatePipe, std_err = Inherit }
+  (_, Just out, _, ph) <- createProcess (proc "stty" args) { std_in = Inherit, std_out = CreatePipe, std_err = NoStream }
   text <- hGetContents out
   _ <- length text `seq` waitForProcess ph
   pure (Just text)
@@ -96,7 +133,7 @@ withUiTerminal action = do
   hSetEncoding stdout utf8
   saved <- runStty ["-g"]
   let restore = do
-        writeOut "\ESC[0m\ESC[?25h\ESC[?1049l"
+        writeOut "\ESC[?2004l\ESC[0m\ESC[?25h\ESC[?1049l"
         flushOut
         case saved of
           Just s -> do
@@ -108,10 +145,9 @@ withUiTerminal action = do
   bracket
     (do
       _ <- runStty ["raw", "-echo"]
-      writeOut "\ESC[?1049h\ESC[?25l\ESC[2J\ESC[H"
+      writeOut "\ESC[?1049h\ESC[?25l\ESC[?2004h\ESC[2J\ESC[H"
       flushOut
-      size <- Just <$> getSize
-      pure size)
+      pure Nothing)
     (\_ -> restore)
     action
 
