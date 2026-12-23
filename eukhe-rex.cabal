@@ -18,6 +18,8 @@ library
   exposed-modules:
       EukheRex.App
       EukheRex.Json
+      EukheRex.Model
+      EukheRex.Render
       EukheRex.Rex
       EukheRex.Rpc
       EukheRex.Term

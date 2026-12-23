@@ -8,6 +8,8 @@ import System.Environment (getArgs, getProgName)
 import System.Timeout (timeout)
 
 import EukheRex.App
+import EukheRex.Model (App(..), newApp)
+import EukheRex.Render (renderScreen, sidebarLines)
 import EukheRex.Rex
 import EukheRex.Rpc
 import EukheRex.Term

@@ -1,436 +1,320 @@
 module EukheRex.App
-  ( App(..)
-  , newApp
-  , initialCommands
+  ( initialCommands
   , applyRpcFrame
   , handleKey
-  , renderScreen
-  , sidebarLines
   , isQuit
   ) where
 
 import Data.Char (isSpace)
-import Data.List (isPrefixOf, intercalate)
+import Data.List (isPrefixOf)
 import Data.Maybe (fromMaybe, mapMaybe)
 
 import EukheRex.Json
+import EukheRex.Model
 import EukheRex.Rpc
-import EukheRex.Term
-
-data Block = BText String | BThinking String
-  deriving (Eq, Show)
-
-data ToolStatus = TSPending | TSRunning | TSDone | TSError
-  deriving (Eq, Show)
-
-data Tool = Tool
-  { toolId :: String
-  , toolName :: String
-  , toolArgs :: String
-  , toolStatus :: ToolStatus
-  , toolOutput :: String
-  , toolError :: Bool
-  } deriving (Eq, Show)
-
-data Entry
-  = EUser String
-  | EAssistant [Block] Bool (Maybe String) Bool
-  | ETool Tool
-  | ENotice String
-  deriving (Eq, Show)
-
-data ModelChoice = ModelChoice
-  { mcProvider :: String
-  , mcId :: String
-  , mcName :: String
-  } deriving (Eq, Show)
-
-data Overlay
-  = OModel [ModelChoice] Int
-  | OContext
-  | OHelp
-  deriving (Eq, Show)
-
-data App = App
-  { appRpc :: Rpc
-  , appEntries :: [Entry]
-  , appDraft :: String
-  , appCursor :: Int
-  , appHistory :: [String]
-  , appHistoryPos :: Int
-  , appModel :: String
-  , appProvider :: String
-  , appThinking :: String
-  , appStreaming :: Bool
-  , appSessionId :: String
-  , appSessionName :: Maybe String
-  , appContextTokens :: Double
-  , appContextWindow :: Double
-  , appCost :: Double
-  , appInputTokens :: Double
-  , appOutputTokens :: Double
-  , appCwd :: String
-  , appNote :: Maybe String
-  , appOverlay :: Maybe Overlay
-  , appScroll :: Int
-  , appQuit :: Bool
-  , appDirty :: Bool
-  , appShowThinking :: Bool
-  , appModels :: [ModelChoice]
-  , appQueued :: Int
-  }
-
-newApp :: Rpc -> String -> App
-newApp rpc cwd = App
-  { appRpc = rpc
-  , appEntries = []
-  , appDraft = ""
-  , appCursor = 0
-  , appHistory = []
-  , appHistoryPos = 0
-  , appModel = "no model"
-  , appProvider = ""
-  , appThinking = ""
-  , appStreaming = False
-  , appSessionId = ""
-  , appSessionName = Nothing
-  , appContextTokens = 0
-  , appContextWindow = 0
-  , appCost = 0
-  , appInputTokens = 0
-  , appOutputTokens = 0
-  , appCwd = cwd
-  , appNote = Nothing
-  , appOverlay = Nothing
-  , appScroll = 0
-  , appQuit = False
-  , appDirty = True
-  , appShowThinking = True
-  , appModels = []
-  , appQueued = 0
-  }
+import EukheRex.Term (Key(..))
 
 isQuit :: App -> Bool
 isQuit = appQuit
 
 initialCommands :: Rpc -> IO ()
-initialCommands rpc = do
-  _ <- sendCommand rpc "get_state" []
-  _ <- sendCommand rpc "get_messages" []
-  _ <- sendCommand rpc "get_session_stats" []
-  pure ()
+initialCommands rpc = mapM_ (\command -> sendCommand rpc command []) ["get_state", "get_messages", "get_session_stats"]
 
 applyRpcFrame :: App -> JValue -> IO App
 applyRpcFrame app frame =
-  case jLookup "type" frame >>= jString of
-    Just "response" -> pure (applyResponse app frame)
-    Just "_parse_error" -> pure app { appNote = Just ("protocol error: " ++ fromMaybe "?" (jLookup "text" frame >>= jString)) }
-    Just "message_start" -> pure (applyMessageStart app frame)
-    Just "message_update" -> pure (applyMessageUpdate app frame)
-    Just "message_end" -> pure (applyMessageEnd app frame)
-    Just "tool_execution_start" -> pure (applyToolStart app frame)
-    Just "tool_execution_update" -> pure (applyToolUpdate app frame)
-    Just "tool_execution_end" -> pure (applyToolEnd app frame)
-    Just "agent_start" -> pure app { appStreaming = True, appDirty = True }
-    Just "agent_end" -> pure app { appStreaming = False, appDirty = True }
-    Just "turn_end" ->
-      case jLookup "error" frame >>= jString of
-        Just err -> pure (appendNotice app ("Error: " ++ err))
-        Nothing -> pure app
-    Just "session_info_changed" ->
-      pure app
-        { appSessionName = jLookup "name" frame >>= jString
-        , appDirty = True
-        }
-    Just "thinking_level_changed" ->
-      pure app { appThinking = fromMaybe (appThinking app) (jLookup "level" frame >>= jString), appDirty = True }
-    Just "compaction_start" -> pure (appendNotice app "Compacting context…")
-    Just "compaction_end" -> pure app { appDirty = True }
-    Just "auto_retry_start" ->
-      pure (attachNote app ("Retrying: " ++ fromMaybe "request failed" (jLookup "errorMessage" frame >>= jString)))
-    Just "auto_retry_end" -> pure app { appDirty = True }
-    _ -> pure app
+  pure $ case frameKind frame of
+    Just "response" -> applyResponse app frame
+    Just "_parse_error" -> noteApp app ("protocol error: " ++ fromMaybe "?" (strAt ["text"] frame))
+    Just "message_start" -> applyMessageStart app frame
+    Just "message_update" -> applyMessageUpdate app frame
+    Just "message_end" -> applyMessageEnd app frame
+    Just "tool_execution_start" -> applyToolStart app frame
+    Just "tool_execution_update" -> applyToolUpdate app frame
+    Just "tool_execution_end" -> applyToolEnd app frame
+    Just "agent_start" -> app { appStreaming = True, appDirty = True }
+    Just "agent_end" -> app { appStreaming = False, appDirty = True }
+    Just "turn_end" -> maybe app (appendNotice app . ("Error: " ++)) (strAt ["error"] frame)
+    Just "session_info_changed" -> app { appSessionName = strAt ["name"] frame, appDirty = True }
+    Just "thinking_level_changed" -> app { appThinking = fromMaybe (appThinking app) (strAt ["level"] frame), appDirty = True }
+    Just "compaction_start" -> appendNotice app "Compacting context…"
+    Just "compaction_end" -> app { appDirty = True }
+    Just "auto_retry_start" -> noteApp app ("Retrying: " ++ fromMaybe "request failed" (strAt ["errorMessage"] frame))
+    Just "auto_retry_end" -> app { appDirty = True }
+    _ -> app
+
+frameKind :: JValue -> Maybe String
+frameKind = strAt ["type"]
+
+strAt :: [String] -> JValue -> Maybe String
+strAt path value = jAt path value >>= jString
 
 applyResponse :: App -> JValue -> App
 applyResponse app frame =
-  case jLookup "command" frame >>= jString of
-    Just "get_state" -> applyState app (fromMaybe JNull (jLookup "data" frame))
-    Just "get_messages" -> applyMessages app (fromMaybe JNull (jLookup "data" frame))
-    Just "get_session_stats" -> applyStats app (fromMaybe JNull (jLookup "data" frame))
-    Just "get_available_models" -> applyModelsResponse app (fromMaybe JNull (jLookup "data" frame))
-    Just "set_model" ->
-      case jLookup "data" frame of
-        Just model | jBool' (jLookup "success" frame) -> applyModelObject app model
-        _ -> app { appNote = Just ("model change failed: " ++ fromMaybe "error" (jLookup "error" frame >>= jString)), appDirty = True }
-    Just "prompt" ->
-      if jBool' (jLookup "success" frame) then app else app { appNote = Just (fromMaybe "prompt failed" (jLookup "error" frame >>= jString)), appDirty = True }
-    Just "compact" ->
-      if jBool' (jLookup "success" frame) then app else app { appNote = Just (fromMaybe "compact failed" (jLookup "error" frame >>= jString)), appDirty = True }
-    Just "new_session" ->
-      if jBool' (jLookup "success" frame)
-        then app { appEntries = [], appScroll = 0, appNote = Just "new session", appDirty = True }
-        else app { appNote = Just (fromMaybe "new session failed" (jLookup "error" frame >>= jString)), appDirty = True }
+  case strAt ["command"] frame of
+    Just "get_state" -> applyState app (field "data" frame)
+    Just "get_messages" -> applyMessages app (field "data" frame)
+    Just "get_session_stats" -> applyStats app (field "data" frame)
+    Just "get_available_models" -> applyModels app (field "data" frame)
+    Just "set_model"
+      | succeeded frame -> applyModel app (field "data" frame)
+      | otherwise -> failed "model change" frame app
+    Just "prompt"
+      | succeeded frame -> app
+      | otherwise -> failed "prompt" frame app
+    Just "compact"
+      | succeeded frame -> app
+      | otherwise -> failed "compact" frame app
+    Just "new_session"
+      | succeeded frame -> app { appEntries = [], appScroll = 0, appNote = Just "new session", appDirty = True }
+      | otherwise -> failed "new session" frame app
     _ -> app
 
-jBool' :: Maybe JValue -> Bool
-jBool' (Just (JBool True)) = True
-jBool' _ = False
+field :: String -> JValue -> JValue
+field key value = fromMaybe JNull (jLookup key value)
+
+succeeded :: JValue -> Bool
+succeeded frame = jLookup "success" frame == Just (JBool True)
+
+failed :: String -> JValue -> App -> App
+failed action frame app =
+  noteApp app (action ++ " failed: " ++ fromMaybe "unknown error" (strAt ["error"] frame))
 
 applyState :: App -> JValue -> App
-applyState app dataVal =
-  let model = jLookup "model" dataVal
-      modelName = fromMaybe (appModel app) (model >>= jLookup "name" >>= jString)
-      provider = fromMaybe (appProvider app) (model >>= jLookup "provider" >>= jString)
-      thinking = fromMaybe (appThinking app) (jLookup "thinkingLevel" dataVal >>= jString)
-      streaming = jBool' (jLookup "isStreaming" dataVal)
-      sid = fromMaybe (appSessionId app) (jLookup "sessionId" dataVal >>= jString)
-      name = jLookup "sessionName" dataVal >>= jString
-      actions = jLookup "sessionActions" dataVal
-      queued = maybe 0 (fromMaybe 0 . jInt) (actions >>= jLookup "queuedCount")
+applyState app dataValue =
+  let model = fromMaybe JNull (jLookup "model" dataValue)
+      actions = fromMaybe JNull (jLookup "sessionActions" dataValue)
   in app
-      { appModel = modelName
-      , appProvider = provider
-      , appThinking = thinking
-      , appStreaming = streaming
-      , appSessionId = sid
-      , appSessionName = name
-      , appQueued = queued
+      { appModel = fromMaybe (appModel app) (strAt ["name"] model)
+      , appProvider = fromMaybe (appProvider app) (strAt ["provider"] model)
+      , appThinking = fromMaybe (appThinking app) (strAt ["thinkingLevel"] dataValue)
+      , appStreaming = jLookup "isStreaming" dataValue == Just (JBool True)
+      , appSessionId = fromMaybe (appSessionId app) (strAt ["sessionId"] dataValue)
+      , appSessionName = strAt ["sessionName"] dataValue
+      , appQueued = fromMaybe 0 (jLookup "queuedCount" actions >>= jInt)
       , appDirty = True
       }
 
-applyModelObject :: App -> JValue -> App
-applyModelObject app model =
+applyModel :: App -> JValue -> App
+applyModel app model =
   app
-    { appModel = fromMaybe (appModel app) (jLookup "name" model >>= jString)
-    , appProvider = fromMaybe (appProvider app) (jLookup "provider" model >>= jString)
+    { appModel = fromMaybe (appModel app) (strAt ["name"] model)
+    , appProvider = fromMaybe (appProvider app) (strAt ["provider"] model)
     , appNote = Just "model updated"
     , appDirty = True
     }
 
 applyMessages :: App -> JValue -> App
-applyMessages app dataVal =
-  let messages = fromMaybe [] (jLookup "messages" dataVal >>= jArray)
-  in app { appEntries = parseMessages messages, appScroll = 0, appDirty = True }
+applyMessages app dataValue =
+  let messages = fromMaybe [] (jLookup "messages" dataValue >>= jArray)
+  in app { appEntries = mapMaybe parseMessage messages, appScroll = 0, appDirty = True }
 
-parseMessages :: [JValue] -> [Entry]
-parseMessages = concatMap parseMessage
-  where
-    parseMessage m =
-      case jLookup "role" m >>= jString of
-        Just "user" -> [EUser (userText (fromMaybe JNull (jLookup "content" m)))]
-        Just "assistant" -> [EAssistant (assistantBlocks (fromMaybe JNull (jLookup "content" m))) False (jLookup "errorMessage" m >>= jString) False]
-        Just "toolResult" ->
-          let tid = fromMaybe "" (jLookup "toolCallId" m >>= jString)
-              out = extractOutput (fromMaybe JNull (jLookup "content" m))
-              err = jBool' (jLookup "isError" m)
-          in [ETool (Tool tid (fromMaybe "tool" (jLookup "toolName" m >>= jString)) "" (if err then TSError else TSDone) out err)]
-        Just other -> [ENotice ("message: " ++ other)]
-        Nothing -> []
-
-userText :: JValue -> String
-userText (JStr s) = s
-userText (JArr blocks) = intercalate "\n" (mapMaybe blockText blocks)
-userText _ = ""
-
-blockText :: JValue -> Maybe String
-blockText b =
-  case jLookup "type" b >>= jString of
-    Just "text" -> jLookup "text" b >>= jString
-    Just "thinking" -> jLookup "thinking" b >>= jString
+parseMessage :: JValue -> Maybe Entry
+parseMessage message =
+  case strAt ["role"] message of
+    Just "user" -> Just (EUser (userText (jLookup "content" message)))
+    Just "assistant" -> Just (assistantEntry message False)
+    Just "toolResult" -> Just (ETool (toolFromResult message))
     _ -> Nothing
 
-assistantBlocks :: JValue -> [Block]
-assistantBlocks (JStr s) = [BText s]
-assistantBlocks (JArr blocks) = mapMaybe toBlock blocks
-assistantBlocks _ = []
-
-toBlock :: JValue -> Maybe Block
-toBlock b =
-  case jLookup "type" b >>= jString of
-    Just "text" -> BText <$> (jLookup "text" b >>= jString)
-    Just "thinking" -> BThinking <$> (jLookup "thinking" b >>= jString)
-    Just "reasoning" -> BThinking <$> (jLookup "text" b >>= jString)
-    _ -> Nothing
-
-extractOutput :: JValue -> String
-extractOutput (JStr s) = s
-extractOutput (JArr blocks) = intercalate "\n" (mapMaybe blockText blocks)
-extractOutput _ = ""
+assistantEntry :: JValue -> Bool -> Entry
+assistantEntry message streaming =
+  EAssistant
+    (assistantBlocks (jLookup "content" message))
+    streaming
+    (strAt ["errorMessage"] message)
+    (strAt ["stopReason"] message == Just "aborted")
 
 applyStats :: App -> JValue -> App
-applyStats app dataVal =
-  let ctx = jLookup "contextUsage" dataVal
-      tok = fromMaybe 0 (ctx >>= jLookup "tokens" >>= jNumber)
-      win = fromMaybe 0 (ctx >>= jLookup "contextWindow" >>= jNumber)
-      cost = fromMaybe 0 (jLookup "cost" dataVal >>= jNumber)
-      toks = jLookup "tokens" dataVal
-      inp = fromMaybe 0 (toks >>= jLookup "input" >>= jNumber)
-      outp = fromMaybe 0 (toks >>= jLookup "output" >>= jNumber)
+applyStats app dataValue =
+  let context = fromMaybe JNull (jLookup "contextUsage" dataValue)
+      tokens = fromMaybe JNull (jLookup "tokens" dataValue)
   in app
-      { appContextTokens = tok
-      , appContextWindow = win
-      , appCost = cost
-      , appInputTokens = inp
-      , appOutputTokens = outp
+      { appContextTokens = numberAt ["tokens"] context
+      , appContextWindow = numberAt ["contextWindow"] context
+      , appCost = numberAt ["cost"] dataValue
+      , appInputTokens = numberAt ["input"] tokens
+      , appOutputTokens = numberAt ["output"] tokens
       , appDirty = True
       }
 
-applyModelsResponse :: App -> JValue -> App
-applyModelsResponse app dataVal =
-  let models = parseModelChoices (fromMaybe [] (jLookup "models" dataVal >>= jArray))
-  in app
-      { appModels = models
-      , appOverlay = Just (OModel models 0)
-      , appNote = Nothing
-      , appDirty = True
-      }
+numberAt :: [String] -> JValue -> Double
+numberAt path value = fromMaybe 0 (jAt path value >>= jNumber)
 
-parseModelChoices :: [JValue] -> [ModelChoice]
-parseModelChoices = mapMaybe toChoice
-  where
-    toChoice m = do
-      provider <- jLookup "provider" m >>= jString
-      mid <- jLookup "id" m >>= jString
-      let name = fromMaybe mid (jLookup "name" m >>= jString)
-      pure (ModelChoice provider mid name)
+applyModels :: App -> JValue -> App
+applyModels app dataValue =
+  let models = mapMaybe modelChoice (fromMaybe [] (jLookup "models" dataValue >>= jArray))
+  in app { appModels = models, appOverlay = Just (OModel models 0), appNote = Nothing, appDirty = True }
+
+modelChoice :: JValue -> Maybe ModelChoice
+modelChoice model = do
+  provider <- strAt ["provider"] model
+  modelId <- strAt ["id"] model
+  let name = fromMaybe modelId (strAt ["name"] model)
+  pure (ModelChoice provider modelId name)
 
 applyMessageStart :: App -> JValue -> App
 applyMessageStart app frame =
   case jLookup "message" frame of
-    Just m ->
-      case jLookup "role" m >>= jString of
-        Just "user" -> app { appEntries = appEntries app ++ [EUser (userText (fromMaybe JNull (jLookup "content" m)))], appDirty = True, appScroll = 0 }
-        Just "assistant" -> app { appEntries = appEntries app ++ [EAssistant (assistantBlocks (fromMaybe JNull (jLookup "content" m))) True Nothing False], appDirty = True, appScroll = 0 }
-        Just "toolResult" -> applyToolResultMessage app m
-        _ -> app
+    Just message -> case strAt ["role"] message of
+      Just "user" -> app { appEntries = appEntries app ++ [EUser (userText (jLookup "content" message))], appDirty = True, appScroll = 0 }
+      Just "assistant" -> app { appEntries = appEntries app ++ [assistantEntry message True], appDirty = True, appScroll = 0 }
+      Just "toolResult" -> applyToolResultMessage app message
+      _ -> app
     Nothing -> app
 
 applyMessageUpdate :: App -> JValue -> App
 applyMessageUpdate app frame =
-  case jLookup "message" frame of
-    Just m ->
-      case jLookup "role" m >>= jString of
-        Just "assistant" ->
-          let blocks = assistantBlocks (fromMaybe JNull (jLookup "content" m))
-              err = jLookup "errorMessage" m >>= jString
-          in app { appEntries = replaceStreamingAssistant (appEntries app) blocks err, appDirty = True }
-        _ -> app
-    Nothing -> app
+  case jLookup "message" frame >>= strAt ["role"] of
+    Just "assistant" ->
+      let message = fromMaybe JNull (jLookup "message" frame)
+          blocks = assistantBlocks (jLookup "content" message)
+          err = strAt ["errorMessage"] message
+      in app { appEntries = updateStreaming (appEntries app) blocks err Nothing, appDirty = True }
+    _ -> app
 
 applyMessageEnd :: App -> JValue -> App
 applyMessageEnd app frame =
   case jLookup "message" frame of
-    Just m ->
-      case jLookup "role" m >>= jString of
-        Just "assistant" ->
-          let blocks = assistantBlocks (fromMaybe JNull (jLookup "content" m))
-              err = jLookup "errorMessage" m >>= jString
-              aborted = (jLookup "stopReason" m >>= jString) == Just "aborted"
-          in app { appEntries = finishStreamingAssistant (appEntries app) blocks err aborted, appDirty = True }
-        Just "user" ->
-          if any isUserEntry (appEntries app)
-            then app
-            else app { appEntries = appEntries app ++ [EUser (userText (fromMaybe JNull (jLookup "content" m)))], appDirty = True }
-        Just "toolResult" -> applyToolResultMessage app m
-        _ -> app
+    Just message -> case strAt ["role"] message of
+      Just "assistant" ->
+        let blocks = assistantBlocks (jLookup "content" message)
+            err = strAt ["errorMessage"] message
+            aborted = strAt ["stopReason"] message == Just "aborted"
+        in app { appEntries = updateStreaming (appEntries app) blocks err (Just aborted), appDirty = True }
+      Just "toolResult" -> applyToolResultMessage app message
+      _ -> app
     Nothing -> app
-  where
-    isUserEntry (EUser _) = True
-    isUserEntry _ = False
 
 applyToolResultMessage :: App -> JValue -> App
-applyToolResultMessage app m =
-  let tid = fromMaybe "" (jLookup "toolCallId" m >>= jString)
-      out = extractOutput (fromMaybe JNull (jLookup "content" m))
-      err = jBool' (jLookup "isError" m)
-      status = if err then TSError else TSDone
-      entries = if tid == ""
-        then appEntries app ++ [ETool (Tool "" "tool" "" status out err)]
-        else updateTool (appEntries app) tid (\t -> t { toolOutput = out, toolStatus = status, toolError = err })
+applyToolResultMessage app message =
+  let tool = toolFromResult message
+      entries = case toolId tool of
+        "" -> appEntries app ++ [ETool tool]
+        identifier -> updateTool (appEntries app) identifier (\existing -> existing { toolOutput = toolOutput tool, toolStatus = toolStatus tool, toolError = toolError tool })
   in app { appEntries = entries, appDirty = True }
 
-replaceStreamingAssistant :: [Entry] -> [Block] -> Maybe String -> [Entry]
-replaceStreamingAssistant entries blocks err = reverse (go (reverse entries))
-  where
-    go [] = []
-    go (EAssistant _ True _ _ : rest) = EAssistant blocks True err False : rest
-    go (e : rest) = e : go rest
+toolFromResult :: JValue -> Tool
+toolFromResult message =
+  let isError = jLookup "isError" message == Just (JBool True)
+  in Tool
+      { toolId = fromMaybe "" (strAt ["toolCallId"] message)
+      , toolName = fromMaybe "tool" (strAt ["toolName"] message)
+      , toolArgs = ""
+      , toolStatus = statusFromError isError
+      , toolOutput = summarizeResult message
+      , toolError = isError
+      }
 
-finishStreamingAssistant :: [Entry] -> [Block] -> Maybe String -> Bool -> [Entry]
-finishStreamingAssistant entries blocks err aborted = reverse (go (reverse entries))
+statusFromError :: Bool -> ToolStatus
+statusFromError True = TSError
+statusFromError False = TSDone
+
+updateStreaming :: [Entry] -> [Block] -> Maybe String -> Maybe Bool -> [Entry]
+updateStreaming entries blocks err aborted = reverse (go (reverse entries))
   where
-    go [] = [EAssistant blocks False err aborted]
-    go (EAssistant _ True _ _ : rest) = EAssistant blocks False err aborted : rest
-    go (e : rest) = e : go rest
+    go [] = case aborted of
+      Just isAborted -> [EAssistant blocks False err isAborted]
+      Nothing -> []
+    go (EAssistant _ True _ _ : rest) = EAssistant blocks (aborted == Nothing) err (fromMaybe False aborted) : rest
+    go (entry : rest) = entry : go rest
 
 applyToolStart :: App -> JValue -> App
 applyToolStart app frame =
-  let tid = fromMaybe "" (jLookup "toolCallId" frame >>= jString)
-      name = fromMaybe "tool" (jLookup "toolName" frame >>= jString)
-      args = maybe "" summarizeArgs (jLookup "args" frame)
-      tool = Tool tid name args TSRunning "" False
+  let tool = Tool
+        { toolId = fromMaybe "" (strAt ["toolCallId"] frame)
+        , toolName = fromMaybe "tool" (strAt ["toolName"] frame)
+        , toolArgs = maybe "" summarizeArgs (jLookup "args" frame)
+        , toolStatus = TSRunning
+        , toolOutput = ""
+        , toolError = False
+        }
   in app { appEntries = appEntries app ++ [ETool tool], appDirty = True, appScroll = 0 }
 
 applyToolUpdate :: App -> JValue -> App
 applyToolUpdate app frame =
-  let tid = fromMaybe "" (jLookup "toolCallId" frame >>= jString)
-      out = maybe (toolOutputOf app tid) summarizeResult (jLookup "partialResult" frame)
-  in app { appEntries = updateTool (appEntries app) tid (\t -> t { toolOutput = out }), appDirty = True }
+  let identifier = fromMaybe "" (strAt ["toolCallId"] frame)
+      output = maybe (toolOutputOf app identifier) summarizeResult (jLookup "partialResult" frame)
+  in app { appEntries = updateTool (appEntries app) identifier (\tool -> tool { toolOutput = output }), appDirty = True }
 
 applyToolEnd :: App -> JValue -> App
 applyToolEnd app frame =
-  let tid = fromMaybe "" (jLookup "toolCallId" frame >>= jString)
-      err = jBool' (jLookup "isError" frame)
-      out = maybe "" summarizeResult (jLookup "result" frame)
-      status = if err then TSError else TSDone
-  in app { appEntries = updateTool (appEntries app) tid (\t -> t { toolOutput = out, toolStatus = status, toolError = err }), appDirty = True }
+  let identifier = fromMaybe "" (strAt ["toolCallId"] frame)
+      isError = jLookup "isError" frame == Just (JBool True)
+      output = maybe "" summarizeResult (jLookup "result" frame)
+  in app
+      { appEntries = updateTool (appEntries app) identifier (\tool -> tool { toolOutput = output, toolStatus = statusFromError isError, toolError = isError })
+      , appDirty = True
+      }
 
 summarizeResult :: JValue -> String
-summarizeResult r =
-  case jLookup "content" r of
-    Just c -> extractOutput c
-    Nothing -> extractOutput r
+summarizeResult result =
+  case jLookup "content" result of
+    Just content -> contentText content
+    Nothing -> contentText result
+
+contentText :: JValue -> String
+contentText (JStr text) = text
+contentText (JArr blocks) = intercalateLines (mapMaybe blockText blocks)
+contentText _ = ""
+
+userText :: Maybe JValue -> String
+userText content = contentText (fromMaybe JNull content)
+
+blockText :: JValue -> Maybe String
+blockText value =
+  case strAt ["type"] value of
+    Just "text" -> strAt ["text"] value
+    Just "thinking" -> strAt ["thinking"] value
+    _ -> Nothing
+
+assistantBlocks :: Maybe JValue -> [Block]
+assistantBlocks (Just (JStr text)) = [BText text]
+assistantBlocks (Just (JArr blocks)) = mapMaybe block blocks
+assistantBlocks _ = []
+
+block :: JValue -> Maybe Block
+block value =
+  case strAt ["type"] value of
+    Just "text" -> BText <$> strAt ["text"] value
+    Just "thinking" -> BThinking <$> strAt ["thinking"] value
+    Just "reasoning" -> BThinking <$> strAt ["text"] value
+    _ -> Nothing
 
 summarizeArgs :: JValue -> String
 summarizeArgs args =
-  chooseFirst
-    [ jLookup "command" args >>= jString
-    , jLookup "path" args >>= jString
-    , jLookup "file_path" args >>= jString
-    , jLookup "pattern" args >>= jString
-    , jLookup "query" args >>= jString
-    ]
+  case mapMaybe lookupKey keys of
+    (value : _) -> take 100 value
+    [] -> take 80 (compact (encodeJson args))
   where
-    chooseFirst xs = fromMaybe (clip 80 (compact (encodeJson args))) (firstJust xs)
-    firstJust [] = Nothing
-    firstJust (Just x : _) = Just (clip 100 x)
-    firstJust (Nothing : rest) = firstJust rest
+    keys = ["command", "path", "file_path", "pattern", "query"]
+    lookupKey key = jLookup key args >>= jString
 
-toolOutputOf :: App -> String -> String
-toolOutputOf app tid =
-  case findTool tid (appEntries app) of
-    Just t -> toolOutput t
-    Nothing -> ""
+compact :: String -> String
+compact = map (\char -> if char == '\n' then ' ' else char)
+
+intercalateLines :: [String] -> String
+intercalateLines [] = ""
+intercalateLines [line] = line
+intercalateLines (line : rest) = line ++ "\n" ++ intercalateLines rest
 
 updateTool :: [Entry] -> String -> (Tool -> Tool) -> [Entry]
-updateTool entries tid f = map update entries
+updateTool entries identifier update = map change entries
   where
-    update (ETool t) | toolId t == tid = ETool (f t)
-    update e = e
+    change (ETool tool) | toolId tool == identifier = ETool (update tool)
+    change entry = entry
 
-findTool :: String -> [Entry] -> Maybe Tool
-findTool tid entries = case mapMaybe unwrap entries of
-  (t : _) -> Just t
-  [] -> Nothing
-  where
-    unwrap (ETool t) | toolId t == tid = Just t
-    unwrap _ = Nothing
+toolOutputOf :: App -> String -> String
+toolOutputOf app identifier =
+  case [toolOutput tool | ETool tool <- appEntries app, toolId tool == identifier] of
+    (output : _) -> output
+    [] -> ""
 
 appendNotice :: App -> String -> App
-appendNotice app text = app { appEntries = appEntries app ++ [ENotice text], appDirty = True, appScroll = 0 }
+appendNotice app text =
+  app { appEntries = appEntries app ++ [ENotice text], appDirty = True, appScroll = 0 }
 
-attachNote :: App -> String -> App
-attachNote app note = app { appNote = Just note, appDirty = True }
+noteApp :: App -> String -> App
+noteApp app note = app { appNote = Just note, appDirty = True }
 
 handleKey :: App -> Key -> IO App
 handleKey app key =
@@ -442,25 +326,34 @@ handleOverlayKey :: App -> Overlay -> Key -> IO App
 handleOverlayKey app overlay key =
   case (overlay, key) of
     (_, KEsc) -> pure app { appOverlay = Nothing, appDirty = True }
-    (OModel models idx, KUp) -> pure app { appOverlay = Just (OModel models (max 0 (idx - 1))), appDirty = True }
-    (OModel models idx, KDown) -> pure app { appOverlay = Just (OModel models (min (length models - 1) (idx + 1))), appDirty = True }
-    (OModel models idx, KEnter) ->
-      case drop idx models of
-        (choice : _) -> do
-          _ <- sendCommand (appRpc app) "set_model" [("provider", JStr (mcProvider choice)), ("modelId", JStr (mcId choice))]
-          pure app { appOverlay = Nothing, appModel = mcName choice, appProvider = mcProvider choice, appDirty = True, appNote = Just ("switching to " ++ mcName choice) }
-        [] -> pure app { appOverlay = Nothing, appDirty = True }
+    (OModel models index, KUp) -> pure app { appOverlay = Just (OModel models (max 0 (index - 1))), appDirty = True }
+    (OModel models index, KDown) -> pure app { appOverlay = Just (OModel models (min (length models - 1) (index + 1))), appDirty = True }
+    (OModel models index, KEnter) -> selectModel app models index
     (_, KCtrl 'c') -> pure app { appOverlay = Nothing, appDirty = True }
     _ -> pure app
+
+selectModel :: App -> [ModelChoice] -> Int -> IO App
+selectModel app models index =
+  case drop index models of
+    (choice : _) -> do
+      _ <- sendCommand (appRpc app) "set_model" [("provider", JStr (mcProvider choice)), ("modelId", JStr (mcId choice))]
+      pure app
+        { appOverlay = Nothing
+        , appModel = mcName choice
+        , appProvider = mcProvider choice
+        , appDirty = True
+        , appNote = Just ("switching to " ++ mcName choice)
+        }
+    [] -> pure app { appOverlay = Nothing, appDirty = True }
 
 handleMainKey :: App -> Key -> IO App
 handleMainKey app key =
   case key of
-    KChar c -> pure (insertDraft app c)
+    KChar char -> pure (editDraft app (insertCharacter char))
     KEnter -> submitDraft app
-    KTab -> pure (insertDraft app ' ')
-    KBackspace -> pure (backspace app)
-    KDelete -> pure (deleteForward app)
+    KTab -> pure (editDraft app (insertCharacter ' '))
+    KBackspace -> pure (editDraft app backspaceDraft)
+    KDelete -> pure (editDraft app deleteDraft)
     KLeft -> pure (moveCursor app (-1))
     KRight -> pure (moveCursor app 1)
     KHome -> pure (moveCursorToLine app True)
@@ -470,60 +363,68 @@ handleMainKey app key =
     KPageUp -> pure app { appScroll = appScroll app + 10, appDirty = True }
     KPageDown -> pure app { appScroll = max 0 (appScroll app - 10), appDirty = True }
     KEsc -> pure app { appDraft = "", appCursor = 0, appNote = Nothing, appDirty = True }
-    KPaste text -> pure (insertText app text)
-    KCtrl 'c' -> do
-      if appStreaming app
-        then do
-          _ <- sendCommand (appRpc app) "abort" []
-          pure app { appNote = Just "aborting…", appDirty = True }
-        else pure app { appQuit = True }
+    KPaste text -> pure (editDraft app (insertTextDraft text))
+    KCtrl 'c' -> handleAbort app
     KCtrl 'd' -> pure app { appQuit = null (appDraft app) }
     KCtrl 'l' -> pure app { appDirty = True }
     KCtrl 'a' -> pure app { appCursor = 0, appDirty = True }
     KCtrl 'e' -> pure app { appCursor = length (appDraft app), appDirty = True }
-    KCtrl 'u' -> pure app { appDraft = drop (appCursor app) (appDraft app), appCursor = 0, appDirty = True }
-    KCtrl 'k' -> pure app { appDraft = take (appCursor app) (appDraft app), appDirty = True }
-    KCtrl 'j' -> pure (insertCharAt app '\n')
+    KCtrl 'u' -> pure (editDraft app dropBeforeCursor)
+    KCtrl 'k' -> pure (editDraft app dropAfterCursor)
+    KCtrl 'j' -> pure (editDraft app (insertCharacter '\n'))
     KCtrl 'o' -> pure app { appShowThinking = not (appShowThinking app), appDirty = True }
-    KCtrl 'w' -> pure (deleteWord app)
+    KCtrl 'w' -> pure (editDraft app dropTrailingWord)
     _ -> pure app
 
-insertDraft :: App -> Char -> App
-insertDraft app c = insertCharAt app c
+handleAbort :: App -> IO App
+handleAbort app
+  | appStreaming app = do
+      _ <- sendCommand (appRpc app) "abort" []
+      pure app { appNote = Just "aborting…", appDirty = True }
+  | otherwise = pure app { appQuit = True }
 
-insertCharAt :: App -> Char -> App
-insertCharAt app c =
-  let (before, after) = splitAt (appCursor app) (appDraft app)
-      draft' = before ++ [c] ++ after
-  in app { appDraft = draft', appCursor = appCursor app + 1, appDirty = True }
+editDraft :: App -> (String -> Int -> (String, Int)) -> App
+editDraft app operation =
+  let (draft, cursor) = operation (appDraft app) (appCursor app)
+  in app { appDraft = draft, appCursor = cursor, appDirty = True }
 
-insertText :: App -> String -> App
-insertText app text =
-  let (before, after) = splitAt (appCursor app) (appDraft app)
-  in app { appDraft = before ++ text ++ after, appCursor = appCursor app + length text, appDirty = True }
+insertCharacter :: Char -> String -> Int -> (String, Int)
+insertCharacter char draft cursor =
+  insertTextDraft (char : "") draft cursor
 
-backspace :: App -> App
-backspace app
-  | appCursor app <= 0 = app
-  | otherwise =
-      let (before, after) = splitAt (appCursor app) (appDraft app)
-          before' = init before
-      in app { appDraft = before' ++ after, appCursor = appCursor app - 1, appDirty = True }
+insertTextDraft :: String -> String -> Int -> (String, Int)
+insertTextDraft text draft cursor =
+  let (before, after) = splitAt cursor draft
+  in (before ++ text ++ after, cursor + length text)
 
-deleteForward :: App -> App
-deleteForward app
-  | appCursor app >= length (appDraft app) = app
-  | otherwise =
-      let (before, after) = splitAt (appCursor app) (appDraft app)
-      in app { appDraft = before ++ drop 1 after, appDirty = True }
+backspaceDraft :: String -> Int -> (String, Int)
+backspaceDraft draft cursor =
+  case cursor of
+    0 -> (draft, 0)
+    value -> (removeAt (value - 1) draft, value - 1)
 
-deleteWord :: App -> App
-deleteWord app =
-  let (before, after) = splitAt (appCursor app) (appDraft app)
-      trimmed = reverse (dropWhile isSpace (reverse before))
-      before' = reverse (dropWhile (not . isSpace) trimmed)
-      removed = length before - length before'
-  in app { appDraft = before' ++ after, appCursor = max 0 (appCursor app - removed), appDirty = True }
+deleteDraft :: String -> Int -> (String, Int)
+deleteDraft draft cursor
+  | cursor >= length draft = (draft, cursor)
+  | otherwise = (removeAt cursor draft, cursor)
+
+dropBeforeCursor :: String -> Int -> (String, Int)
+dropBeforeCursor draft cursor = (drop cursor draft, 0)
+
+dropAfterCursor :: String -> Int -> (String, Int)
+dropAfterCursor draft cursor = (take cursor draft, cursor)
+
+dropTrailingWord :: String -> Int -> (String, Int)
+dropTrailingWord draft cursor =
+  let (before, after) = splitAt cursor draft
+      kept = reverse (dropWhile (not . isSpace) (reverse (dropWhile isSpace (reverse before))))
+  in (kept ++ after, length kept)
+
+removeAt :: Int -> String -> String
+removeAt index input =
+  case splitAt index input of
+    (before, _ : after) -> before ++ after
+    (before, []) -> before
 
 moveCursor :: App -> Int -> App
 moveCursor app delta =
@@ -531,446 +432,78 @@ moveCursor app delta =
 
 moveCursorToLine :: App -> Bool -> App
 moveCursorToLine app toStart =
-  let (before, _) = splitAt (appCursor app) (appDraft app)
-      lineStart = case elemIndicesFromEnd '\n' before of
-        (idx : _) -> idx + 1
-        [] -> 0
-      lineEnd = case elemIndices '\n' (drop (appCursor app) (appDraft app)) of
-        (idx : _) -> appCursor app + idx
-        [] -> length (appDraft app)
+  let (before, after) = splitAt (appCursor app) (appDraft app)
+      lineStart = appCursor app - length (takeWhile (/= '\n') (reverse before))
+      lineEnd = appCursor app + length (takeWhile (/= '\n') after)
   in app { appCursor = if toStart then lineStart else lineEnd, appDirty = True }
-
-elemIndices :: Char -> String -> [Int]
-elemIndices c s = [i | (i, ch) <- zip [0 ..] s, ch == c]
-
-elemIndicesFromEnd :: Char -> String -> [Int]
-elemIndicesFromEnd c s = reverse (elemIndices c s)
 
 historyPrev :: App -> App
 historyPrev app =
-  let hist = reverse (appHistory app)
-      pos = min (length hist - 1) (appHistoryPos app)
-  in if null hist || pos < 0
-       then app
-       else let draft = hist !! pos
-            in app { appDraft = draft, appCursor = length draft, appHistoryPos = min (length hist) (pos + 1), appDirty = True }
+  case drop (appHistoryPos app) (appHistory app) of
+    (text : _) ->
+      app
+        { appDraft = text
+        , appCursor = length text
+        , appHistoryPos = appHistoryPos app + 1
+        , appDirty = True
+        }
+    [] -> app
 
 historyNext :: App -> App
 historyNext app =
-  if appHistoryPos app <= 0
-    then app
-    else app { appDraft = "", appCursor = 0, appHistoryPos = 0, appDirty = True }
+  case appHistoryPos app of
+    0 -> app
+    position ->
+      let draft = case drop (position - 2) (appHistory app) of
+            (text : _) -> text
+            [] -> ""
+      in app
+          { appDraft = draft
+          , appCursor = length draft
+          , appHistoryPos = position - 1
+          , appDirty = True
+          }
 
 submitDraft :: App -> IO App
-submitDraft app =
-  let text = appDraft app
-  in if all isSpace text
-       then pure app
-       else
-         let app1 = app { appDraft = "", appCursor = 0, appHistory = text : appHistory app, appHistoryPos = 0, appDirty = True }
-         in if "/" `isPrefixOf` text
-              then handleSlash app1 text
-              else do
-                let behavior = if appStreaming app then "steer" else "followUp"
-                _ <- sendCommand (appRpc app) "prompt" [("message", JStr text), ("streamingBehavior", JStr behavior)]
-                pure app1
+submitDraft app
+  | all isSpace (appDraft app) = pure app
+  | otherwise =
+      let sent = app
+            { appDraft = ""
+            , appCursor = 0
+            , appHistory = appDraft app : appHistory app
+            , appHistoryPos = 0
+            , appDirty = True
+            }
+      in if "/" `isPrefixOf` appDraft app
+           then handleSlash sent (appDraft app)
+           else sendPrompt sent (appDraft app)
 
 handleSlash :: App -> String -> IO App
 handleSlash app text =
-  case words (drop 1 text) of
-    ("model" : _) -> do
+  case commandWord text of
+    "model" -> do
       _ <- sendCommand (appRpc app) "get_available_models" []
       pure app { appOverlay = Just (OModel [] 0), appNote = Just "loading models…" }
-    ("context" : _) -> pure app { appOverlay = Just OContext }
-    ("help" : _) -> pure app { appOverlay = Just OHelp }
-    ("new" : _) -> do
-      _ <- sendCommand (appRpc app) "new_session" []
-      pure app { appNote = Just "starting new session…" }
-    ("compact" : _) -> do
-      _ <- sendCommand (appRpc app) "compact" []
-      pure app { appNote = Just "compacting…" }
-    ("clear" : _) -> pure app { appEntries = [], appScroll = 0 }
-    ("quit" : _) -> pure app { appQuit = True }
-    ("thinking" : _) -> pure app { appNote = Just ("thinking: " ++ appThinking app) }
-    _ -> do
-      _ <- sendCommand (appRpc app) "prompt" [("message", JStr text)]
-      pure app
+    "context" -> pure app { appOverlay = Just OContext }
+    "help" -> pure app { appOverlay = Just OHelp }
+    "new" -> sendSimple app "new_session" "starting new session…"
+    "compact" -> sendSimple app "compact" "compacting…"
+    "clear" -> pure app { appEntries = [], appScroll = 0 }
+    "quit" -> pure app { appQuit = True }
+    "thinking" -> pure app { appNote = Just ("thinking: " ++ appThinking app) }
+    _ -> sendPrompt app text
 
-renderScreen :: App -> Size -> Bool -> [String]
-renderScreen app size externalSidebar =
-  let rows = sizeRows size
-      cols = sizeCols size
-      (sideWidth, mainWidth) =
-        if externalSidebar || cols < 90
-          then (0, cols)
-          else (28, cols - 29)
-      mainLines = renderMain app mainWidth rows
-      side = if sideWidth > 0 then sidebarLines app (sideWidth - 1) rows else []
-      combined =
-        if sideWidth > 0
-          then zipWith (\s m -> padTo sideWidth s ++ styleDim "│" ++ padTo mainWidth m) side mainLines
-          else mainLines
-  in take rows (map (padTo cols) (combined ++ repeat (replicate cols ' ')))
+commandWord :: String -> String
+commandWord text = takeWhile (not . isSpace) (drop 1 text)
 
-sidebarLines :: App -> Int -> Int -> [String]
-sidebarLines app width height =
-  let w = max 10 width
-      ctxPct = if appContextWindow app <= 0 then 0 else (appContextTokens app / appContextWindow app) * 100
-      meterWidth = max 4 (w - 4)
-      filled = min meterWidth (round (ctxPct / 100 * fromIntegral meterWidth :: Double))
-      meter = styleAccent (replicate filled '█') ++ styleDim (replicate (meterWidth - filled) '░')
-      modelLine = wrapPlain w (appModel app)
-      prov = if null (appProvider app) then "" else "provider  " ++ styleDim (appProvider app)
-      thinking = "thinking  " ++ styleAccent (appThinking app)
-      session = "session   " ++ styleDim (fromMaybe "unnamed" (appSessionName app))
-      cwdLines = wrapPlain w (appCwd app)
-      tokLine = "context   " ++ fmtCount (round (appContextTokens app)) ++ " / " ++ fmtCount (round (appContextWindow app)) ++ " · " ++ printf1 ctxPct ++ "%"
-      costLine = "cost      $" ++ printf2 (appCost app)
-      ioLine = "tokens    in " ++ fmtCount (round (appInputTokens app)) ++ " · out " ++ fmtCount (round (appOutputTokens app))
-      queued = if appQueued app > 0 then ["queued    " ++ styleWarning (show (appQueued app))] else []
-      content =
-        [ styleTitle " EUKHE"
-        , ""
-        , styleDim " model" ] ++ map ((" " ++) . styleBold) modelLine ++
-        [ " " ++ styleDim prov
-        , " " ++ styleDim thinking
-        , " " ++ styleDim session
-        , ""
-        , " " ++ styleDim " context"
-        , " " ++ meter
-        , " " ++ styleDim tokLine
-        , " " ++ styleDim ioLine
-        , " " ++ styleDim costLine
-        , ""
-        , " " ++ styleDim " workspace"
-        ] ++ map ((" " ++) . styleDim) cwdLines ++
-        [""] ++ map (" " ++) queued ++
-        [ ""
-        , styleDim " keys"
-        , styleDim " Enter     send"
-        , styleDim " Ctrl+J    newline"
-        , styleDim " Ctrl+O    thinking"
-        , styleDim " Ctrl+C    abort"
-        , styleDim " Ctrl+D    quit"
-        , styleDim " /model    pick model"
-        , styleDim " /context  context"
-        , styleDim " /help     commands"
-        ]
-      padded = map (clipAnsi w . padTo w) content
-  in take height (padded ++ repeat (replicate w ' '))
+sendSimple :: App -> String -> String -> IO App
+sendSimple app command note = do
+  _ <- sendCommand (appRpc app) command []
+  pure app { appNote = Just note }
 
-renderMain :: App -> Int -> Int -> [String]
-renderMain app width height =
-  let header = renderHeader app width
-      sep = styleDim (replicate width '─')
-      composerRows = composerHeight app width
-      transcriptHeight = max 1 (height - 3 - composerRows)
-      transcript = renderTranscript app width transcriptHeight
-      composer = renderComposer app width
-      overlayLines = case appOverlay app of
-        Nothing -> []
-        Just overlay -> renderOverlay app overlay width transcriptHeight
-      withOverlay =
-        if null overlayLines
-          then transcript
-          else overlayLines ++ drop (length overlayLines) transcript
-      status = renderStatus app width
-  in header : sep : take transcriptHeight withOverlay ++ composer ++ [status]
-
-composerHeight :: App -> Int -> Int
-composerHeight app width =
-  let bannerLines = if appStreaming app then 1 else 0
-      draftLines = max 1 (length (wrapPlain (max 10 (width - 4)) (appDraft app)))
-      noteLines = case appNote app of
-        Just _ -> 1
-        Nothing -> 0
-  in bannerLines + draftLines + noteLines + 3
-
-renderHeader :: App -> Int -> String
-renderHeader app width =
-  let left = styleTitle " Eukhe" ++ styleDim "  " ++ styleBold (appModel app)
-      think = if null (appThinking app) then "" else styleDim (" · " ++ appThinking app)
-      sess = maybe "" (\n -> styleDim (" · " ++ n)) (appSessionName app)
-      right = if appStreaming app then styleAccent "● working " else styleDim "○ idle "
-      base = clipAnsi (max 10 (width - length (stripAnsi right) - length (stripAnsi left) - 1)) (left ++ think ++ sess)
-      gap = max 1 (width - length (stripAnsi base) - length (stripAnsi right))
-  in clipAnsi width (base ++ replicate gap ' ' ++ right)
-
-renderTranscript :: App -> Int -> Int -> [String]
-renderTranscript app width height =
-  let linesAll = concatMap (renderEntry app width) (appEntries app)
-      total = length linesAll
-      maxScroll = max 0 (total - height)
-      scroll = min maxScroll (appScroll app)
-      end = total - scroll
-      start = max 0 (end - height)
-      visible = slice start height linesAll
-  in if null linesAll
-       then [ "", styleDim "  Start a conversation with Eukhe." ]
-       else map (padTo width) visible
-
-slice :: Int -> Int -> [a] -> [a]
-slice start count = take count . drop start
-
-renderEntry :: App -> Int -> Entry -> [String]
-renderEntry app width entry =
-  case entry of
-    EUser text ->
-      styleUser "  You" :
-      map ("  " ++) (renderMarkdown (width - 4) text) ++ [""]
-    EAssistant blocks streaming err aborted ->
-      let showBlocks = filter (includeBlock app) blocks
-          body = concatMap (renderBlock width streaming) showBlocks
-          errLines = maybe [] (\e -> [styleError ("  " ++ e)]) err
-          abortLine = if aborted then [styleWarning "  (interrupted)"] else []
-          streamingTail = if streaming then [styleAccent "  ▍ streaming…"] else []
-      in styleAccent "  Eukhe" : body ++ errLines ++ abortLine ++ streamingTail ++ [""]
-    ETool tool ->
-      let status = case toolStatus tool of
-            TSPending -> styleDim "○"
-            TSRunning -> styleAccent "◐"
-            TSDone -> styleSuccess "●"
-            TSError -> styleError "✗"
-          title = styleBold (toolName tool)
-          arg = if null (toolArgs tool) then "" else styleDim (" " ++ clip 72 (toolArgs tool))
-          headLine = "  " ++ status ++ " " ++ title ++ arg
-          outLines = if null (toolOutput tool)
-                       then []
-                       else map ("    " ++) (take 6 (wrapPlain (width - 6) (toolOutput tool)))
-      in headLine : outLines ++ [""]
-    ENotice text ->
-      [ styleDim ("  · " ++ clip (max 10 (width - 4)) text) , "" ]
-
-includeBlock :: App -> Block -> Bool
-includeBlock app (BThinking _) = appShowThinking app
-includeBlock _ _ = True
-
-renderBlock :: Int -> Bool -> Block -> [String]
-renderBlock width streaming block =
-  case block of
-    BThinking text ->
-      let wrapped = wrapPlain (width - 4) text
-      in map (\l -> styleDim ("  Thinking · " ++ l)) (take 6 wrapped)
-    BText text ->
-      if all isSpace text
-        then []
-        else map ("  " ++) (inlineStyled (width - 4) text) ++ (if streaming then [] else [])
-
-renderMarkdown :: Int -> String -> [String]
-renderMarkdown width text = inlineStyled width text
-
-inlineStyled :: Int -> String -> [String]
-inlineStyled width text =
-  let cleaned = stripMarkdown text
-      paragraphs = splitLines cleaned
-  in concatMap (styleParagraph width) paragraphs
-
-stripMarkdown :: String -> String
-stripMarkdown = goOff
-  where
-    goOff [] = []
-    goOff ('`' : '`' : '`' : rest) =
-      let (_, after) = breakOn "\n" (dropWhile (/= '\n') rest)
-      in goOff (drop 1 after)
-    goOff ('#' : rest) = goOff rest
-    goOff ('*' : '*' : rest) = goOff rest
-    goOff ('`' : rest) = goOff rest
-    goOff ('_' : '_' : rest) = goOff rest
-    goOff (c : rest) = c : goOff rest
-
-breakOn :: String -> String -> (String, String)
-breakOn needle hay = go [] hay
-  where
-    go acc [] = (reverse acc, [])
-    go acc rest@(c : cs)
-      | needle `isPrefixOf` rest = (reverse acc, drop (length needle) rest)
-      | otherwise = go (c : acc) cs
-
-splitLines :: String -> [String]
-splitLines [] = [""]
-splitLines s =
-  let (line, rest) = break (== '\n') s
-  in case rest of
-       [] -> [line]
-       (_ : tl) -> line : splitLines tl
-
-styleParagraph :: Int -> String -> [String]
-styleParagraph width line =
-  let trimmed = trim line
-  in if null trimmed then []
-     else if "#" `isPrefixOf` trim (line) && not (null trimmed)
-       then map (styleBold . styleAccent) (wrapPlain width trimmed)
-       else wrapPlain width trimmed
-
-composerLines :: App -> Int -> [String]
-composerLines app width =
-  let inner = max 10 (width - 4)
-      before = take (appCursor app) (appDraft app)
-      after = drop (appCursor app) (appDraft app)
-      withCaret = if null after then before ++ "▌" else before ++ "▌" ++ after
-      wrapped = wrapPlain inner withCaret
-      styledLines = map (styleDraft) wrapped
-      burst = if appStreaming app
-                then [ styleWarning "  working… type to steer, Ctrl+C to abort" ]
-                else []
-      note = maybe [] (\n -> [ styleDim ("  " ++ clip (max 10 (width - 4)) n) ]) (appNote app)
-  in burst ++ [ styleDim "  ┌" ++ replicate (max 4 (width - 5)) '─' ] ++
-     map (\l -> styleDim "  │ " ++ l) styledLines ++
-     [ styleDim "  └" ++ replicate (max 4 (width - 5)) '─' ] ++ note ++
-     [ styleDim "  Enter send · Ctrl+J newline · Ctrl+O thinking · /help commands · PgUp/PgDn scroll" ]
-
-styleDraft :: String -> String
-styleDraft l = l
-
-renderComposer :: App -> Int -> [String]
-renderComposer app width = composerLines app width
-
-renderOverlay :: App -> Overlay -> Int -> Int -> [String]
-renderOverlay app overlay width height =
-  let boxWidth = min (width - 4) 66
-      title = case overlay of
-        OModel _ _ -> "Select model"
-        OContext -> "Context"
-        OHelp -> "Commands"
-      body = case overlay of
-        OModel models idx ->
-          if null models
-            then [ styleDim "Loading models…" ]
-            else map (\(i, m) -> (if i == idx then styleAccent "› " else "  ") ++ styleBold (mcName m) ++ styleDim ("  " ++ mcProvider m ++ "/" ++ mcId m)) (zip [0 ..] models)
-        OContext -> contextBody app
-        OHelp -> helpBody
-      boxHeight = min (height - 2) (max 6 (length body + 2))
-      visible = take (boxHeight - 2) body
-      borderTop = "┌─ " ++ styleBold title ++ " " ++ replicate (max 0 (boxWidth - length title - 6)) '─' ++ "┐"
-      borderBottom = "└" ++ replicate (boxWidth - 2) '─' ++ "┘"
-      innerLines = map (\l -> "│ " ++ padTo (boxWidth - 4) (clipAnsi (boxWidth - 4) l) ++ " │") visible
-      blank = "│ " ++ replicate (boxWidth - 4) ' ' ++ " │"
-      paddedBody = innerLines ++ replicate (max 0 (boxHeight - 2 - length innerLines)) blank
-      box = borderTop : paddedBody ++ [borderBottom]
-      leftPad = replicate (max 0 ((width - boxWidth) `div` 2)) ' '
-      topPad = replicate (max 0 ((height - length box) `div` 2)) ""
-  in topPad ++ map (leftPad ++) box
-
-contextBody :: App -> [String]
-contextBody app =
-  let pct = if appContextWindow app <= 0 then 0 else appContextTokens app / appContextWindow app * 100
-  in [ "Model       " ++ appModel app
-     , "Provider    " ++ appProvider app
-     , "Thinking    " ++ appThinking app
-     , "Session     " ++ fromMaybe "unnamed" (appSessionName app) ++ "  " ++ appSessionId app
-     , "Context     " ++ fmtCount (round (appContextTokens app)) ++ " / " ++ fmtCount (round (appContextWindow app)) ++ "  (" ++ printf1 pct ++ "%)"
-     , "Tokens      input " ++ fmtCount (round (appInputTokens app)) ++ " · output " ++ fmtCount (round (appOutputTokens app))
-     , "Cost        $" ++ printf2 (appCost app)
-     , "Workspace   " ++ appCwd app
-     , ""
-     , styleDim "Esc closes"
-     ]
-
-helpBody :: [String]
-helpBody =
-  [ "/model      pick a model"
-  , "/context    show context usage"
-  , "/new        start a new session"
-  , "/compact    compact the conversation"
-  , "/clear      clear the local transcript"
-  , "/help       this help"
-  , "/quit       exit"
-  , ""
-  , "Keys: Enter send, Ctrl+J newline, Ctrl+O thinking,"
-  , "      PgUp/PgDn scroll, Ctrl+C abort, Ctrl+D quit"
-  ]
-
-renderStatus :: App -> Int -> String
-renderStatus app width =
-  let left = styleDim " " ++ styleAccent "Eukhe" ++ styleDim "  " ++ fromMaybe "" (fmap (\n -> clip 40 n ++ "  ") (appSessionName app))
-      right = if appStreaming app then styleAccent "streaming " else styleSuccess "ready "
-  in padTo width (clipAnsi (max 10 (width - length (stripAnsi right))) left ++ right)
-
-styleTitle, styleBold, styleDim, styleAccent, styleUser, styleSuccess, styleWarning, styleError :: String -> String
-styleTitle s = "\ESC[1;36m" ++ s ++ "\ESC[0m"
-styleBold s = "\ESC[1m" ++ s ++ "\ESC[0m"
-styleDim s = "\ESC[2;90m" ++ s ++ "\ESC[0m"
-styleAccent s = "\ESC[36m" ++ s ++ "\ESC[0m"
-styleUser s = "\ESC[35m" ++ s ++ "\ESC[0m"
-styleSuccess s = "\ESC[32m" ++ s ++ "\ESC[0m"
-styleWarning s = "\ESC[33m" ++ s ++ "\ESC[0m"
-styleError s = "\ESC[31m" ++ s ++ "\ESC[0m"
-
-stripAnsi :: String -> String
-stripAnsi [] = []
-stripAnsi ('\ESC' : '[' : rest) = stripAnsi (dropWhile (/= 'm') (drop 1 rest))
-stripAnsi (c : rest) = c : stripAnsi rest
-
-clipAnsi :: Int -> String -> String
-clipAnsi width s
-  | width <= 0 = ""
-  | otherwise = go 0 s
-  where
-    go _ [] = []
-    go used ('\ESC' : '[' : rest) =
-      let (_, after) = break (== 'm') rest
-      in "\ESC[" ++ takeWhile (/= 'm') rest ++ "m" ++ go used (drop 1 after)
-    go used (c : rest)
-      | used >= width = []
-      | otherwise = c : go (used + 1) rest
-
-padTo :: Int -> String -> String
-padTo width s =
-  let n = width - length (stripAnsi s)
-  in if n <= 0 then clipAnsi width s else s ++ replicate n ' '
-
-wrapPlain :: Int -> String -> [String]
-wrapPlain width text
-  | width <= 1 = [text]
-  | otherwise = concatMap (wrapLine width) (splitLines text)
-  where
-    wrapLine w line
-      | null line = [""]
-      | otherwise = go w line
-    go w remaining =
-      let (chunk, rest) = takeUpTo w remaining
-      in if null rest
-           then [chunk]
-           else chunk : go w (dropWhile (== ' ') rest)
-
-takeUpTo :: Int -> String -> (String, String)
-takeUpTo width s =
-  if length s <= width
-    then (s, "")
-    else
-      let prefix = take width s
-          rest = drop width s
-      in case break (== ' ') (reverse prefix) of
-           (tailRev, ' ' : _) | not (null tailRev) ->
-             (reverse tailRev, dropWhile (== ' ') (drop (length tailRev + 1) s))
-           _ -> (prefix, rest)
-
-trim :: String -> String
-trim = dropWhile isSpace . reverse . dropWhile isSpace . reverse
-
-clip :: Int -> String -> String
-clip n s = if length s <= n then s else take (max 0 (n - 1)) s ++ "…"
-
-fmtCount :: Int -> String
-fmtCount n
-  | n >= 1000000000 = printf1 (fromIntegral n / 1000000000 :: Double) ++ "B"
-  | n >= 1000000 = printf1 (fromIntegral n / 1000000 :: Double) ++ "M"
-  | n >= 1000 = printf1 (fromIntegral n / 1000 :: Double) ++ "K"
-  | otherwise = show n
-
-printf1 :: Double -> String
-printf1 x = let s = show (fromIntegral (round (x * 10) :: Int) / 10 :: Double) in if ".0" `isSuffixOf` s then take (length s - 2) s else s
-
-printf2 :: Double -> String
-printf2 x =
-  let n = round (x * 100) :: Int
-      whole = n `div` 100
-      frac = abs (n `mod` 100)
-      pad2 = if frac < 10 then "0" ++ show frac else show frac
-  in show whole ++ "." ++ pad2
-
-isSuffixOf :: String -> String -> Bool
-isSuffixOf suffix s = reverse suffix `isPrefixOf` reverse s
-
-compact :: String -> String
-compact = map (\c -> if c == '\n' then ' ' else c)
+sendPrompt :: App -> String -> IO App
+sendPrompt app text = do
+  let fields = ("message", JStr text) : [("streamingBehavior", JStr "steer") | appStreaming app]
+  _ <- sendCommand (appRpc app) "prompt" fields
+  pure app

@@ -91,7 +91,9 @@ Bindings: `alt+cmd+e` open, `alt+shift+cmd+e` attach, `alt+cmd+c` context,
 
 ```
 app/Main.hs              CLI, event loop, renderer glue
-src/EukheRex/App.hs      state machine, RPC event folding, layout and rendering
+src/EukheRex/Model.hs    typed state: entries, tools, overlays, App
+src/EukheRex/App.hs      RPC event folding, key and draft transitions
+src/EukheRex/Render.hs   pure terminal layout and frame rendering
 src/EukheRex/Rpc.hs      spawns `eukhe --mode rpc`, JSONL writer/reader
 src/EukheRex/Json.hs     JSON parser/encoder (Parsec)
 src/EukheRex/Term.hs     raw terminal, ANSI size, key/paste parser
