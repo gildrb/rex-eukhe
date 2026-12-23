@@ -7,7 +7,6 @@ module EukheRex.Model
   , Overlay(..)
   , App(..)
   , newApp
-  , toolLabel
   ) where
 
 import EukheRex.Rpc (Rpc)
@@ -109,8 +108,3 @@ newApp rpc cwd = App
   , appModels = []
   , appQueued = 0
   }
-
-toolLabel :: ToolStatus -> String
-toolLabel TSRunning = "running"
-toolLabel TSDone = "done"
-toolLabel TSError = "error"

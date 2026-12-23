@@ -366,7 +366,7 @@ wrapLine width line =
 takeUpTo :: Int -> String -> (String, String)
 takeUpTo width input =
   case splitAt width input of
-    (chunk, []) -> (input, "")
+    (_, []) -> (input, "")
     (chunk, rest) ->
       let (beforeSpace, afterSpace) = break (== ' ') (reverse chunk)
       in case afterSpace of
