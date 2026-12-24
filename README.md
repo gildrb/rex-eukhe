@@ -72,9 +72,11 @@ Other slash text and normal prompts go to the Eukhe backend.
 
 Inside Rex (`REX_SESSION` and `REX_BLOCK` set), eukhe-rex calls
 `rex api call session.new_split` to create a right-hand **Eukhe context** split.
-The helper pane (`eukhe-rex pane --frame PATH`) polls an ANSI frame file written
-by the main process and closes about one second after the chat exits. Outside
-Rex the same sidebar renders inside the main pane when the pane is wide enough.
+The helper pane (`eukhe-rex pane --frame PATH --parent PID`) polls an ANSI frame
+file written by the main process, watches its parent, and exits — closing the
+split — about a tenth of a second after the chat exits, crashes, or its pane is
+closed; it also removes the frame file. Outside Rex the same sidebar renders
+inside the main pane when the pane is wide enough.
 
 The renderer adapts to narrow and short panes, waits for a real terminal size,
 redraws on resize, and reports working/idle/done/error state through the
@@ -91,6 +93,18 @@ require("eukhe")
 
 Bindings: `alt+cmd+e` open, `alt+shift+cmd+e` attach, `alt+cmd+c` context,
 `alt+cmd+m` model, `alt+cmd+p` commands, `alt+cmd+s` prompt.
+
+## Proof
+
+`proof/rex-pane.py` proves the Rex path against a real Rex daemon: it creates a
+scratch session, runs eukhe-rex over a faux Eukhe backend, asserts the native
+**Eukhe context** block exists and renders `/model`/key hints, asserts the typed
+prompt and assistant reply on the main pane, and kills the scratch session. It
+leaves no helper processes behind.
+
+```sh
+python3 proof/rex-pane.py ~/.local/bin/eukhe-rex path/to/eukhe
+```
 
 ## Architecture
 
