@@ -84,15 +84,39 @@ redraws on resize, and reports working/idle/done/error state through the
 (OSC 7501) so Rex can show activity in session and tab chrome.
 
 `rex/eukhe.lua` carries the Rex palette actions (`eukhe_open`, `eukhe_attach`,
-`eukhe_context`, `eukhe_model`, `eukhe_commands`, `eukhe_prompt`). Install it
-into your Rex config:
+`eukhe_context`, `eukhe_model`, `eukhe_commands`, `eukhe_prompt`,
+`eukhe_paste_image`, `eukhe_status`). Install it into your Rex config:
 
 ```lua
 require("eukhe")
 ```
 
 Bindings: `alt+cmd+e` open, `alt+shift+cmd+e` attach, `alt+cmd+c` context,
-`alt+cmd+m` model, `alt+cmd+p` commands, `alt+cmd+s` prompt.
+`alt+cmd+m` model, `alt+cmd+p` commands, `alt+cmd+s` prompt,
+`alt+cmd+v` paste image.
+
+Every action except open/attach first checks that the focused pane's foreground
+process is `eukhe-rex` and refuses with a clear error otherwise.
+`eukhe_paste_image` reads the clipboard through the terminal's
+permission-gated `clipboard_read` block method and delivers the image bytes or
+uploaded-file path to the pane as one bracketed paste; `eukhe_status` reads
+the pane's Program Status report and shows it in the palette. Pickers and
+prompts use Rex's native `rex.ui` palette; a cancelled prompt is a quiet
+no-op, while timeout / no client / unsupported / busy / failed surface as
+explicit errors.
+
+### Server-side notes
+
+- Actions run on the host the session runs on, so the `eukhe` and `eukhe-rex`
+  helpers must be installed on that host. An iOS client drives a remote
+  session's config actions server-side: install the helpers there, not only
+  on the Mac.
+- SSH is the supported remote transport (`ssh://[user@]host[:port]`); there
+  is no mosh support. Sessions live on the Rex server, so a disconnect loses
+  nothing and mosh buys nothing.
+- eukhe-rex reports working/waiting/finished/failed through the Program
+  Status Protocol (OSC 7501), which is what mobile clients show on tabs and
+  in the session picker; `eukhe_status` reads the same report on demand.
 
 ## Proof
 

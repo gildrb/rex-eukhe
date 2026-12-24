@@ -219,6 +219,8 @@ local function is_eukhe_process(info)
   return false
 end
 
+-- The focused pane hosts eukhe-rex when its foreground process (or the
+-- sole child, when the terminal reports no foreground) is the helper.
 local function focused_block_is_eukhe(ctx)
   local info = terminal_call(ctx, "process", {})
   if type(info) ~= "table" then
@@ -249,24 +251,50 @@ local function send_command(ctx, line)
   return write_to_focused(ctx, line .. "\r")
 end
 
+-- One outcome rule for every rex.ui prompt. `cancelled` is a quiet no-op;
+-- every other documented reason (timeout, no_client, unsupported, busy,
+-- failed, or anything unforeseen) surfaces as an explicit error instead of
+-- a silent nil.
+local UI_REASONS = {
+  timeout = "timed out",
+  no_client = "no connected client can show the prompt",
+  unsupported = "this client cannot show prompts",
+  busy = "another prompt is already open",
+  failed = "failed",
+}
+
+local function ui_outcome(value, why, what)
+  if value ~= nil then
+    return value
+  end
+  if why == "cancelled" then
+    return nil
+  end
+  local text = UI_REASONS[why]
+  if text == nil then
+    text = "failed: " .. tostring(why)
+  end
+  error("eukhe: " .. what .. " " .. text, 0)
+end
+
 local function ask(title, placeholder, confirm)
   local text, why = rex.ui.input({
     title = title,
     placeholder = placeholder,
     confirm = confirm,
   })
-  if text == nil then
-    if why ~= "cancelled" then
-      rex.log("debug", "eukhe: prompt ended: " .. tostring(why))
-    end
-    return nil
-  end
-  return text
+  return ui_outcome(text, why, title)
+end
+
+local function pick(options)
+  local chosen, why = rex.ui.pick(options)
+  return ui_outcome(chosen, why, options.title)
 end
 
 -- The Eukhe slash commands offered by `eukhe_commands`. `argument_title`
 -- marks a command that asks for arguments; `optional` accepts an empty
--- answer and sends the bare command.
+-- answer and sends the bare command. Icons come from Rex's fixed 16-icon
+-- palette set.
 local COMMANDS = {
   {
     name = "context",
@@ -448,7 +476,7 @@ rex.action({
       rex.log("info", "eukhe: no sessions")
       return
     end
-    local chosen = rex.ui.pick({
+    local chosen = pick({
       title = "Attach eukhe session",
       placeholder = "Filter sessions",
       confirm = "Attach",
@@ -500,7 +528,7 @@ rex.action({
         icon = command.icon,
       }
     end
-    local chosen = rex.ui.pick({
+    local chosen = pick({
       title = "Eukhe command",
       placeholder = "Filter commands",
       confirm = "Run",
@@ -551,9 +579,79 @@ rex.action({
   end,
 })
 
+rex.action({
+  name = "eukhe_paste_image",
+  title = "eukhe: Paste Image",
+  description = "Read an image from the clipboard and paste it into the focused eukhe pane (permission-gated)",
+  category = "Eukhe",
+  keywords = "eukhe image paste clipboard photo upload",
+  run = function(ctx)
+    require_eukhe_pane(ctx)
+    -- `clipboard_read` asks the connected client for permission; a denial
+    -- or an unavailable clipboard comes back as nil + reason.
+    local clip, clip_err = terminal_call(ctx, "clipboard_read", {})
+    if type(clip) ~= "table" then
+      error("eukhe: clipboard read refused or unavailable: " .. tostring(clip_err or "no result"), 0)
+    end
+    local payload = clip.path or clip.data
+    if type(payload) ~= "string" or payload == "" then
+      error("eukhe: clipboard holds no image", 0)
+    end
+    -- The terminal's atomic `input` paste part delivers the image bytes or
+    -- uploaded-file path to the program as one bracketed paste.
+    local result, input_err = terminal_call(ctx, "input", { paste = payload })
+    if result == nil then
+      error("eukhe: could not paste into the focused pane: " .. tostring(input_err or "no result"), 0)
+    end
+    return result
+  end,
+})
+
+rex.action({
+  name = "eukhe_status",
+  title = "eukhe: Program Status",
+  description = "Read the focused eukhe pane's Program Status report and show it in the palette",
+  category = "Eukhe",
+  keywords = "eukhe status working waiting finished failed program",
+  run = function(ctx)
+    require_eukhe_pane(ctx)
+    local status, status_err = terminal_call(ctx, "program_status", {})
+    if type(status) ~= "table" then
+      error("eukhe: no program status reported: " .. tostring(status_err or "no result"), 0)
+    end
+    local state = type(status.state) == "string" and status.state or "unknown"
+    local subtitle = {}
+    if type(status.detail) == "string" and trim(status.detail) ~= "" then
+      subtitle[#subtitle + 1] = trim(status.detail)
+    end
+    if type(status.progress) == "string" and trim(status.progress) ~= "" then
+      subtitle[#subtitle + 1] = trim(status.progress)
+    end
+    local detail = nil
+    if type(status.updatedAt) == "string" then
+      detail = "reported " .. status.updatedAt
+    end
+    pick({
+      title = "eukhe status: " .. state,
+      confirm = "Close",
+      items = {
+        {
+          id = "status",
+          title = state,
+          subtitle = #subtitle > 0 and table.concat(subtitle, " | ") or nil,
+          icon = "terminal",
+          detail = detail,
+        },
+      },
+    })
+    return
+  end,
+})
+
 rex.bind("alt+cmd+e", "eukhe_open")
 rex.bind("alt+shift+cmd+e", "eukhe_attach")
 rex.bind("alt+cmd+c", "eukhe_context")
 rex.bind("alt+cmd+m", "eukhe_model")
 rex.bind("alt+cmd+p", "eukhe_commands")
 rex.bind("alt+cmd+s", "eukhe_prompt")
+rex.bind("alt+cmd+v", "eukhe_paste_image")

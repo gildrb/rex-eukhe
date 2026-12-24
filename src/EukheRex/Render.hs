@@ -2,11 +2,12 @@ module EukheRex.Render
   ( renderScreen
   , sidebarLines
   , programStatusReport
+  , encodeBase64
   ) where
 
 import qualified Data.ByteString as BS
 import Data.Char (GeneralCategory(..), generalCategory, isControl, isSpace, ord)
-import Data.List (dropWhileEnd, isSuffixOf)
+import Data.List (dropWhileEnd, intercalate, isPrefixOf, isSuffixOf)
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -14,6 +15,7 @@ import Text.Printf (printf)
 
 import EukheRex.Model
 import EukheRex.Term (Size(..))
+import qualified EukheRex.Tools as Tools
 
 data Style
   = STitle
@@ -99,6 +101,7 @@ sidebarLines app width height =
         ] ++ map ((" " ++) . paint SDim) keyHints
       padded = map (clipAnsi w . padTo w) content
   in take height (padded ++ repeat (replicate w ' '))
+      ++ [pspMarker app]
 
 keyHints :: [String]
 keyHints =
@@ -141,7 +144,7 @@ renderMain app width height
       let header = renderHeader app width
           rule = paint SDim (replicate width '─')
           status = renderStatus app width
-          dock = composerLines app width (height >= 16) (max 1 (height - 10))
+          dock = composerLines app width (height >= 16) (max 3 (min 8 (height - 10)))
           maxBody = max 0 (height - 3)
           fixedDock = take maxBody dock
           transcriptHeight = max 0 (maxBody - length fixedDock)
@@ -228,31 +231,110 @@ renderBlock width block =
 
 toolLines :: Int -> Tool -> [String]
 toolLines width tool =
-  let glyph = case toolStatus tool of
-        TSRunning -> paint SAccent "◐"
-        TSDone -> paint SSuccess "●"
-        TSError -> paint SError "✗"
-      argsLine = maybe "" (\args -> paint SDim (" " ++ clip 72 args)) (nonEmpty (toolArgs tool))
-      headLine = "  " ++ glyph ++ " " ++ paint SBold (toolName tool) ++ argsLine
-      outputLines = map ("    " ++) (take 6 (wrapPlain (max 1 (width - 6)) (toolOutput tool)))
-  in headLine : outputLines ++ [""]
+  case toolView tool of
+    Nothing ->
+      ["  " ++ frameGlyph (toolStatus tool) ++ " " ++ paint SBold (toolName tool), ""]
+    Just view ->
+      headLine width view
+        : applyPreview (Tools.tvPreview view) (concatMap (renderToolBlock width) (Tools.toolBody view))
+        ++ [""]
+
+-- | The card head: status glyph, title, target, meta facts, badges.
+headLine :: Int -> Tools.ToolView -> String
+headLine width view =
+  let facts =
+        Tools.tvMeta view
+          ++ Tools.tvBadges view
+          ++ ["exit " ++ show code | Just code <- [Tools.tvExit view], code /= 0]
+          ++ maybe [] pure (Tools.tvNote view)
+  in clipAnsi width
+      ( "  "
+          ++ cardGlyph (Tools.tvStatus view)
+          ++ " "
+          ++ paint SBold (Tools.tvTitle view)
+          ++ " "
+          ++ paint SDim (clip (max 1 (width - 12)) (Tools.tvTarget view))
+          ++ (if null facts then "" else " " ++ paint SDim (intercalate " · " facts))
+      )
+
+cardGlyph :: Tools.ToolStatus -> String
+cardGlyph status = case status of
+  Tools.Pending -> paint SAccent "◐"
+  Tools.Running -> paint SAccent "◐"
+  Tools.Done -> paint SSuccess "●"
+  Tools.Error -> paint SError "✗"
+  Tools.Cancelled -> paint SDim "◌"
+
+frameGlyph :: ToolStatus -> String
+frameGlyph status = case status of
+  Pending -> paint SAccent "◐"
+  Running -> paint SAccent "◐"
+  Done -> paint SSuccess "●"
+  Error -> paint SError "✗"
+  Cancelled -> paint SDim "◌"
+
+-- | omp collapse rules: `Lines n` keeps the first n rows, `Tail n` the
+-- last n, `PreviewNone` shows only the head, `Children` bounds nested
+-- presenter bodies.
+applyPreview :: Tools.Preview -> [String] -> [String]
+applyPreview preview rows = case preview of
+  Tools.Lines n -> take n rows
+  Tools.Tail n -> drop (max 0 (length rows - n)) rows
+  Tools.PreviewNone -> []
+  Tools.Children -> take 20 rows
+
+renderToolBlock :: Int -> Tools.RenderBlock -> [String]
+renderToolBlock width block = case block of
+  Tools.CodeBlock lang text numbered ->
+    maybe [] (\l -> [paint SDim ("    " ++ l)]) lang
+      ++ numberedRows numbered (lines text)
+  Tools.DiffBlock path diff ->
+    paint SDim ("    " ++ clip (max 1 (width - 8)) path)
+      : map diffRow (lines diff)
+  Tools.AnsiBlock text ->
+    map ("    " ++) (wrapPlain (max 1 (width - 6)) text)
+  Tools.JsonBlock raw ->
+    map ("    " ++) (lines raw)
+  Tools.ChecklistBlock phases ->
+    concat
+      [ paint SDim ("    " ++ title) : map itemRow items
+      | Tools.Phase title items <- phases
+      ]
+  Tools.AgentRow (Tools.AgentInfo name task status) ->
+    ["    " ++ paint SBold name ++ paint SDim (" · " ++ status ++ " · " ++ task)]
+  Tools.FileRows files ->
+    map (\file -> "    " ++ paint SDim file) files
+  Tools.Notice text ->
+    [paint SDim ("    " ++ clip (max 1 (width - 6)) text)]
+  where
+    numberedRows numbered rows = case numbered of
+      True -> [paint SDim (padTo 4 (show n)) ++ " " ++ row | (n, row) <- zip [1 :: Int ..] rows]
+      False -> map ("    " ++) rows
+    diffRow ('+' : rest) = paint SSuccess ("    +" ++ rest)
+    diffRow ('-' : rest) = paint SError ("    -" ++ rest)
+    diffRow row = paint SDim ("    " ++ row)
+    itemRow (Tools.ChecklistItem text status) =
+      "    " ++ itemGlyph status ++ " " ++ text
+    itemGlyph status = case status of
+      Tools.ItemPending -> paint SDim "☐"
+      Tools.ItemActive -> paint SAccent "◐"
+      Tools.ItemDone -> paint SSuccess "☑"
 
 inlineStyled :: Int -> String -> [String]
 inlineStyled width text =
   concatMap (styleParagraph width) (splitLines (stripMarkdown text))
 
 stripMarkdown :: String -> String
-stripMarkdown input =
-  case input of
-    ('`' : '`' : '`' : rest) ->
-      let (_, after) = break (== '\n') rest
-      in stripMarkdown (dropWhile (\char -> char /= '\n') (dropWhile (== '\n') after))
-    ('#' : rest) -> stripMarkdown rest
-    ('*' : '*' : rest) -> stripMarkdown rest
-    ('`' : rest) -> stripMarkdown rest
-    ('_' : '_' : rest) -> stripMarkdown rest
-    (char : rest) -> char : stripMarkdown rest
-    [] -> []
+stripMarkdown input = intercalate "\n" (map stripLine (splitLines input))
+  where
+    stripLine line = removeTokens (dropWhile (== '#') line)
+    removeTokens text
+      | "**" `isPrefixOf` text = removeTokens (drop 2 text)
+      | "`" `isPrefixOf` text = removeTokens (drop 1 text)
+      | "__" `isPrefixOf` text = removeTokens (drop 2 text)
+      | otherwise = case text of
+          (char : rest) -> char : removeTokens rest
+          [] -> []
 
 splitLines :: String -> [String]
 splitLines input =
@@ -270,16 +352,39 @@ styleParagraph width line =
 composerLines :: App -> Int -> Bool -> Int -> [String]
 composerLines app width showHint maxDraftLines =
   let inner = max 10 (width - 6)
-      draftLines = take maxDraftLines (wrapPlain inner (withCursor app))
+      -- the composer box keeps at least three draft rows (five rows with
+      -- borders) so a touch keyboard never loses the field
+      draftLines = take maxDraftLines (wrapPlain inner (withCursor app) ++ repeat "")
       border = replicate (max 0 (width - 4)) '─'
       top = paint SDim ("  ┌" ++ border ++ "┐")
       bottom = paint SDim ("  └" ++ border ++ "┘")
       boxLine line = paint SDim "  │ " ++ padTo inner (clipAnsi inner line) ++ paint SDim " │"
+      chips = [attachmentChips app width | not (null (appAttachments app))]
       burst = [paint SWarning ("  " ++ clip (max 1 (width - 2)) "working… type to steer, Ctrl+C to abort") | appStreaming app]
       note = maybe [] (\message -> [paint SDim ("  " ++ clip (max 1 (width - 2)) message)]) (appNote app)
-      hintText = if width < 75 then "Enter send · Ctrl+J newline · /help commands" else "Enter send · Ctrl+J newline · Ctrl+O thinking · /help commands · PgUp/PgDn scroll"
+      hintText
+        | width <= 80 = "Enter send · /help · ⌫ removes chip"
+        | width < 100 = "Enter send · Ctrl+J newline · /help commands"
+        | otherwise = "Enter send · Ctrl+J newline · Ctrl+O thinking · /help commands · PgUp/PgDn scroll"
       hint = [paint SDim ("  " ++ clip (max 1 (width - 2)) hintText) | showHint]
-  in burst ++ [top] ++ map boxLine draftLines ++ [bottom] ++ note ++ hint
+  in burst ++ chips ++ [top] ++ map boxLine draftLines ++ [bottom] ++ note ++ hint
+
+-- | Attachment chips above the composer: images numbered like their
+-- vision markers, text chips by line count.
+attachmentChips :: App -> Int -> String
+attachmentChips app width =
+  clipAnsi width
+    ( "  "
+        ++ intercalate "  " (zipWith chip [1 :: Int ..] (appAttachments app))
+        ++ paint SDim "  ⌫ removes"
+    )
+  where
+    chip n attachment = case attachment of
+      AImage image -> paint SAccent ("[" ++ show n ++ "] IMG " ++ dims image)
+      ATextChip text -> paint SUser ("[" ++ show n ++ "] TXT " ++ show (length (lines text)) ++ "L")
+    dims image = case (iaWidth image, iaHeight image) of
+      (Just w, Just h) -> show w ++ "×" ++ show h
+      _ -> "ptr"
 
 compactComposer :: App -> Int -> String
 compactComposer app width =
@@ -359,7 +464,16 @@ helpBody =
 
 renderStatus :: App -> Int -> String
 renderStatus app width =
-  let left = paint SDim " " ++ paint SAccent "Eukhe" ++ paint SDim "  " ++ maybe "" (\name -> clip 40 name ++ "  ") (nonEmptyText (appSessionName app))
+  let narrow = width <= 80
+      compactFacts =
+        [clip 18 (appModel app) | narrow, not (null (appModel app))]
+          ++ [printf1 (contextPercent app) ++ "%" | narrow, appContextWindow app > 0]
+          ++ [show (appQueued app) ++ " queued" | appQueued app > 0]
+      left =
+        paint SDim " "
+          ++ paint SAccent "Eukhe"
+          ++ paint SDim ("  " ++ unwords compactFacts ++ "  ")
+          ++ maybe "" (\name -> clip 40 name ++ "  ") (nonEmptyText (appSessionName app))
       right
         | appStreaming app = paint SAccent "streaming "
         | otherwise = paint SSuccess "ready "
@@ -379,13 +493,23 @@ programStatusReport app
         (EAssistant _ False _ True : _) -> report "idle" "Waiting for your message"
         (EAssistant _ False _ False : _) -> report "done" "Eukhe replied"
         (EUser _ : _) -> report "working" "Eukhe is working"
-        (ETool tool : _) | toolStatus tool == TSRunning -> report "working" "Eukhe is using a tool"
+        (ETool tool : _) | toolStatus tool == Running -> report "working" "Eukhe is using a tool"
         _ -> report "idle" "Waiting for your message"
   where
     report state message = "state=" ++ state ++ ":app=eukhe-rex:msg=" ++ base64 message
 
+-- | The pane frame's machine-readable tail: the pane process never
+-- draws this line, it turns the pairs into an OSC 7501 record.
+pspMarker :: App -> String
+pspMarker app = "\SOHpsp:" ++ programStatusReport app
+
 base64 :: String -> String
-base64 input = encode (map fromIntegral (BS.unpack (TE.encodeUtf8 (T.pack input)))) ""
+base64 input = encodeBase64 (TE.encodeUtf8 (T.pack input))
+
+-- | Standard base64 of raw bytes; the single encoding owner shared by
+-- the status message and image attachments.
+encodeBase64 :: BS.ByteString -> String
+encodeBase64 input = encode (map fromIntegral (BS.unpack input)) ""
   where
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     encode [] acc = reverse acc
@@ -540,10 +664,6 @@ trimZero :: String -> String
 trimZero value
   | ".0" `isSuffixOf` value = take (length value - 2) value
   | otherwise = value
-
-nonEmpty :: [a] -> Maybe [a]
-nonEmpty [] = Nothing
-nonEmpty values = Just values
 
 nonEmptyText :: Maybe String -> Maybe String
 nonEmptyText (Just value) | not (null value) = Just value

@@ -9,6 +9,7 @@ module EukheRex.Rex
 import Control.Concurrent (threadDelay)
 import Control.Exception (catch, try, IOException)
 import Control.Monad (when)
+import Data.List (partition)
 import Text.Read (readMaybe)
 import qualified Data.Map.Strict as Map
 import System.Directory (doesFileExist, getCurrentDirectory, removeFile, renameFile)
@@ -99,7 +100,7 @@ runPane args = do
       hSetEncoding stdout utf8
       putStr "\ESC[?1049h\ESC[?25l\ESC[2J\ESC[H"
       hFlush stdout
-      let loop lastContent missing = do
+      let loop lastContent lastStatus missing = do
             alive <- parentAlive parent
             exists <- doesFileExist frame
             if not alive
@@ -107,19 +108,25 @@ runPane args = do
               else if not exists
                 then do
                   threadDelay 150000
-                  if missing > 6 then pure () else loop lastContent (missing + 1)
+                  if missing > 6 then pure () else loop lastContent lastStatus (missing + 1)
                 else do
                   result <- try (readFile frame) :: IO (Either IOException String)
                   let content = either (const "") id result
+                      (rows, status) = splitStatusMarker (lines content)
                   when (content /= lastContent) $ do
-                    let rows = lines content
+                    -- Program Status Protocol: the frame's marker line
+                    -- becomes the root record, so Rex tab headers and the
+                    -- session picker (mobile included) show the state.
+                    case status of
+                      Just pairs | Just pairs /= lastStatus -> putStr (osc7501 pairs)
+                      _ -> pure ()
                     putStr "\ESC[?2026h\ESC[H"
                     mapM_ (\row -> putStr (row ++ "\ESC[K\r\n")) rows
                     putStr "\ESC[0m\ESC[?2026l"
-                    hFlush stdout
+                  hFlush stdout
                   threadDelay 120000
-                  loop content 0
-      loop "" 0 `catch` ignoreIo
+                  loop content status 0
+      loop "" Nothing 0 `catch` ignoreIo
       putStr "\ESC[0m\ESC[?25h\ESC[?1049l"
       hFlush stdout
       removeFile frame `catch` ignoreIo
@@ -144,3 +151,23 @@ parsePaneArgs args = do
       | key == flag = Just value
       | otherwise = lookupArg flag rest
     lookupArg _ _ = Nothing
+
+-- | Split the pane frame into drawable rows and the Program Status
+-- Protocol pairs its marker line carries. `sidebarLines` appends the
+-- `\SOHpsp:` marker after the visible rows; the pane never draws it.
+splitStatusMarker :: [String] -> ([String], Maybe String)
+splitStatusMarker rows =
+  let (markers, drawable) = partition isMarker rows
+  in ( drawable
+     , case markers of
+         (marker : _) -> Just (drop (length markerPrefix) marker)
+         [] -> Nothing
+     )
+  where
+    markerPrefix = "\SOHpsp:"
+    isMarker line = take (length markerPrefix) line == markerPrefix
+
+-- | Wrap PSP pairs in the OSC 7501 frame a terminal that does not know
+-- the sequence ignores.
+osc7501 :: String -> String
+osc7501 pairs = "\ESC]7501;" ++ pairs ++ "\ESC\\"

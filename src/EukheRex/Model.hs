@@ -2,6 +2,10 @@ module EukheRex.Model
   ( Block(..)
   , ToolStatus(..)
   , Tool(..)
+  , Attachment(..)
+  , ImageAttachment(..)
+  , imageAttachments
+  , visionMarkers
   , Entry(..)
   , ModelChoice(..)
   , Overlay(..)
@@ -9,34 +13,76 @@ module EukheRex.Model
   , newApp
   ) where
 
+import EukheRex.Json (JValue)
 import EukheRex.Rpc (Rpc)
+import EukheRex.Tools (ToolStatus(..), ToolView)
 
 data Block
   = BText String
   | BThinking String
   deriving (Eq, Show)
 
-data ToolStatus
-  = TSRunning
-  | TSDone
-  | TSError
-  deriving (Eq, Show)
+-- Tool lifecycle lives in 'EukheRex.Tools.ToolStatus'; the frame keeps
+-- the event-level fact (running/done/error) and the presenter folds it
+-- into the card's own status once.
 
+-- | One tool call as the frames delivered it. The 'ToolView' is decoded
+-- once (at start, then re-decoded only when a partial or final result
+-- merges new details) and carried; rendering never re-parses JSON.
 data Tool = Tool
   { toolId :: String
   , toolName :: String
-  , toolArgs :: String
+  , toolArgs :: JValue
+  , toolDetails :: JValue
   , toolStatus :: ToolStatus
-  , toolOutput :: String
-  , toolError :: Bool
-  } deriving (Eq, Show)
+  , toolView :: Maybe ToolView
+  }
+
+-- | A pending image attachment: base64 bytes plus the mime and the
+-- dimensions when the header format makes them cheap (PNG, GIF).
+data ImageAttachment = ImageAttachment
+  { iaData :: String
+  , iaMime :: String
+  , iaWidth :: Maybe Int
+  , iaHeight :: Maybe Int
+  , iaPending :: Bool
+  }
+  deriving (Eq, Show)
+
+data Attachment
+  = AImage ImageAttachment
+  | ATextChip String
+  deriving (Eq, Show)
+
+-- | The image attachments a prompt can send, in attachment order.
+imageAttachments :: [Attachment] -> [ImageAttachment]
+imageAttachments attachments =
+  [image | AImage image <- attachments, not (iaPending image)]
+
+-- | Vision markers derived once per attachment list: images number by
+-- appearance (omp's `[Image #N, WxH]`), text chips carry none.
+visionMarkers :: [Attachment] -> [String]
+visionMarkers attachments =
+  [marker n image | (n, image) <- numberImages attachments]
+
+-- | Images numbered by appearance, skipping text chips.
+numberImages :: [Attachment] -> [(Int, ImageAttachment)]
+numberImages = go 1
+  where
+    go _ [] = []
+    go n (AImage image : rest) = (n, image) : go (n + 1) rest
+    go n (ATextChip _ : rest) = go n rest
+
+marker :: Int -> ImageAttachment -> String
+marker n image = case (iaWidth image, iaHeight image) of
+  (Just w, Just h) -> "[Image #" ++ show n ++ ", " ++ show w ++ "x" ++ show h ++ "]"
+  _ -> "[Image #" ++ show n ++ "]"
 
 data Entry
   = EUser String
   | EAssistant [Block] Bool (Maybe String) Bool
   | ETool Tool
   | ENotice String
-  deriving (Eq, Show)
 
 data ModelChoice = ModelChoice
   { mcProvider :: String
@@ -55,6 +101,7 @@ data App = App
   , appEntries :: [Entry]
   , appDraft :: String
   , appCursor :: Int
+  , appAttachments :: [Attachment]
   , appHistory :: [String]
   , appHistoryPos :: Int
   , appModel :: String
@@ -85,6 +132,7 @@ newApp rpc cwd = App
   , appEntries = []
   , appDraft = ""
   , appCursor = 0
+  , appAttachments = []
   , appHistory = []
   , appHistoryPos = 0
   , appModel = "no model"

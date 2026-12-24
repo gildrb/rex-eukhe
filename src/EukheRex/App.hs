@@ -5,14 +5,21 @@ module EukheRex.App
   , isQuit
   ) where
 
+import Control.Exception (IOException, try)
 import Data.Char (isSpace)
-import Data.List (isPrefixOf)
+import Data.Bits (shiftL, (.|.))
+import Data.List (intercalate, isPrefixOf, isSuffixOf)
 import Data.Maybe (fromMaybe, mapMaybe)
+import qualified Data.Map.Strict as Map
+import qualified Data.ByteString as BS
+import System.Directory (doesFileExist)
 
 import EukheRex.Json
 import EukheRex.Model
+import EukheRex.Render (encodeBase64)
 import EukheRex.Rpc
 import EukheRex.Term (Key(..))
+import EukheRex.Tools (ToolView(..), toolHead)
 
 isQuit :: App -> Bool
 isQuit = appQuit
@@ -156,7 +163,7 @@ applyMessageStart :: App -> JValue -> App
 applyMessageStart app frame =
   case jLookup "message" frame of
     Just message -> case strAt ["role"] message of
-      Just "user" -> app { appEntries = appEntries app ++ [EUser (userText (jLookup "content" message))], appDirty = True, appScroll = 0 }
+      Just "user" -> appendUserOnce app (userText (jLookup "content" message))
       Just "assistant" -> app { appEntries = appEntries app ++ [assistantEntry message True], appDirty = True, appScroll = 0 }
       Just "toolResult" -> applyToolResultMessage app message
       _ -> app
@@ -190,24 +197,65 @@ applyToolResultMessage app message =
   let tool = toolFromResult message
       entries = case toolId tool of
         "" -> appEntries app ++ [ETool tool]
-        identifier -> updateTool (appEntries app) identifier (\existing -> existing { toolOutput = toolOutput tool, toolStatus = toolStatus tool, toolError = toolError tool })
+        identifier -> updateTool (appEntries app) identifier (mergeResult message)
   in app { appEntries = entries, appDirty = True }
 
 toolFromResult :: JValue -> Tool
 toolFromResult message =
-  let isError = jLookup "isError" message == Just (JBool True)
+  let status = statusFromError (jLookup "isError" message == Just (JBool True))
+      name = fromMaybe "tool" (strAt ["toolName"] message)
+      details = resultDetails JNull message
   in Tool
       { toolId = fromMaybe "" (strAt ["toolCallId"] message)
-      , toolName = fromMaybe "tool" (strAt ["toolName"] message)
-      , toolArgs = ""
-      , toolStatus = statusFromError isError
-      , toolOutput = summarizeResult message
-      , toolError = isError
+      , toolName = name
+      , toolArgs = JNull
+      , toolDetails = details
+      , toolStatus = status
+      , toolView = decodeToolView status name JNull details
       }
 
 statusFromError :: Bool -> ToolStatus
-statusFromError True = TSError
-statusFromError False = TSDone
+statusFromError True = Error
+statusFromError False = Done
+
+-- Fold a final result message into the entry's running tool: merge the
+-- accumulated details with the result's, decode the view once with the
+-- frame-decided status.
+mergeResult :: JValue -> Tool -> Tool
+mergeResult message existing =
+  let status = statusFromError (jLookup "isError" message == Just (JBool True))
+      details = resultDetails (toolDetails existing) message
+  in existing
+      { toolDetails = details
+      , toolStatus = status
+      , toolView = decodeToolView status (toolName existing) (toolArgs existing) details
+      }
+
+-- The effective details of a tool call: the prior accumulated object,
+-- the result's own `details` fields, and the result's text content
+-- under `text` (newest key wins; the presenter layer reads `output`,
+-- `text`, or whole-array content from this one value).
+resultDetails :: JValue -> JValue -> JValue
+resultDetails prior result =
+  let resultText = contentText (fromMaybe JNull (jLookup "content" result))
+  in mergeJson
+      (mergeJson prior (fromMaybe JNull (jLookup "details" result)))
+      (if null resultText then JNull else JObj (Map.singleton "text" (JStr resultText)))
+
+mergeJson :: JValue -> JValue -> JValue
+mergeJson (JObj old) (JObj new) = JObj (Map.union new old)
+mergeJson old JNull = old
+mergeJson _ new = new
+
+-- Decode the card once per event: the frame-decided status and the
+-- details' cancelled flag fix the view's status until the next event.
+decodeToolView :: ToolStatus -> String -> JValue -> JValue -> Maybe ToolView
+decodeToolView status name args details =
+  fmap (\view -> view { tvStatus = viewStatus }) (toolHead name args details)
+  where
+    viewStatus
+      | fromMaybe False (jBool =<< jLookup "cancelled" details) = Cancelled
+      | otherwise = status
 
 updateStreaming :: [Entry] -> [Block] -> Maybe String -> Maybe Bool -> [Entry]
 updateStreaming entries blocks err aborted = reverse (go (reverse entries))
@@ -220,41 +268,50 @@ updateStreaming entries blocks err aborted = reverse (go (reverse entries))
 
 applyToolStart :: App -> JValue -> App
 applyToolStart app frame =
-  let tool = Tool
-        { toolId = fromMaybe "" (strAt ["toolCallId"] frame)
-        , toolName = fromMaybe "tool" (strAt ["toolName"] frame)
-        , toolArgs = maybe "" summarizeArgs (jLookup "args" frame)
-        , toolStatus = TSRunning
-        , toolOutput = ""
-        , toolError = False
+  let identifier = fromMaybe "" (strAt ["toolCallId"] frame)
+      name = fromMaybe "tool" (strAt ["toolName"] frame)
+      args = fromMaybe JNull (jLookup "args" frame)
+      tool = Tool
+        { toolId = identifier
+        , toolName = name
+        , toolArgs = args
+        , toolDetails = JNull
+        , toolStatus = Running
+        , toolView = decodeToolView Running name args JNull
         }
   in app { appEntries = appEntries app ++ [ETool tool], appDirty = True, appScroll = 0 }
 
 applyToolUpdate :: App -> JValue -> App
 applyToolUpdate app frame =
   let identifier = fromMaybe "" (strAt ["toolCallId"] frame)
-      output = maybe (toolOutputOf app identifier) summarizeResult (jLookup "partialResult" frame)
-  in app { appEntries = updateTool (appEntries app) identifier (\tool -> tool { toolOutput = output }), appDirty = True }
+      refine tool = case jLookup "partialResult" frame of
+        Just partial ->
+          let details = resultDetails (toolDetails tool) partial
+          in tool
+              { toolDetails = details
+              , toolView = decodeToolView Running (toolName tool) (toolArgs tool) details
+              }
+        Nothing -> tool
+  in app { appEntries = updateTool (appEntries app) identifier refine, appDirty = True }
 
 applyToolEnd :: App -> JValue -> App
 applyToolEnd app frame =
   let identifier = fromMaybe "" (strAt ["toolCallId"] frame)
-      isError = jLookup "isError" frame == Just (JBool True)
-      output = maybe "" summarizeResult (jLookup "result" frame)
-  in app
-      { appEntries = updateTool (appEntries app) identifier (\tool -> tool { toolOutput = output, toolStatus = statusFromError isError, toolError = isError })
-      , appDirty = True
-      }
-
-summarizeResult :: JValue -> String
-summarizeResult result =
-  case jLookup "content" result of
-    Just content -> contentText content
-    Nothing -> contentText result
+      refine tool = case jLookup "result" frame of
+        Just result ->
+          let status = statusFromError (jLookup "isError" frame == Just (JBool True))
+              details = resultDetails (toolDetails tool) result
+          in tool
+              { toolDetails = details
+              , toolStatus = status
+              , toolView = decodeToolView status (toolName tool) (toolArgs tool) details
+              }
+        Nothing -> tool
+  in app { appEntries = updateTool (appEntries app) identifier refine, appDirty = True }
 
 contentText :: JValue -> String
 contentText (JStr text) = text
-contentText (JArr blocks) = intercalateLines (mapMaybe blockText blocks)
+contentText (JArr blocks) = intercalate "\n" (mapMaybe blockText blocks)
 contentText _ = ""
 
 userText :: Maybe JValue -> String
@@ -280,34 +337,11 @@ block value =
     Just "reasoning" -> BThinking <$> strAt ["text"] value
     _ -> Nothing
 
-summarizeArgs :: JValue -> String
-summarizeArgs args =
-  case mapMaybe lookupKey keys of
-    (value : _) -> take 100 value
-    [] -> take 80 (compact (encodeJson args))
-  where
-    keys = ["command", "path", "file_path", "pattern", "query"]
-    lookupKey key = jLookup key args >>= jString
-
-compact :: String -> String
-compact = map (\char -> if char == '\n' then ' ' else char)
-
-intercalateLines :: [String] -> String
-intercalateLines [] = ""
-intercalateLines [line] = line
-intercalateLines (line : rest) = line ++ "\n" ++ intercalateLines rest
-
 updateTool :: [Entry] -> String -> (Tool -> Tool) -> [Entry]
 updateTool entries identifier update = map change entries
   where
     change (ETool tool) | toolId tool == identifier = ETool (update tool)
     change entry = entry
-
-toolOutputOf :: App -> String -> String
-toolOutputOf app identifier =
-  case [toolOutput tool | ETool tool <- appEntries app, toolId tool == identifier] of
-    (output : _) -> output
-    [] -> ""
 
 appendNotice :: App -> String -> App
 appendNotice app text =
@@ -352,7 +386,7 @@ handleMainKey app key =
     KChar char -> pure (editDraft app (insertCharacter char))
     KEnter -> submitDraft app
     KTab -> pure (editDraft app (insertCharacter ' '))
-    KBackspace -> pure (editDraft app backspaceDraft)
+    KBackspace -> pure (removeLastAttachmentOrEdit app)
     KDelete -> pure (editDraft app deleteDraft)
     KLeft -> pure (moveCursor app (-1))
     KRight -> pure (moveCursor app 1)
@@ -363,7 +397,7 @@ handleMainKey app key =
     KPageUp -> pure app { appScroll = appScroll app + 10, appDirty = True }
     KPageDown -> pure app { appScroll = max 0 (appScroll app - 10), appDirty = True }
     KEsc -> pure app { appDraft = "", appCursor = 0, appNote = Nothing, appDirty = True }
-    KPaste text -> pure (editDraft app (insertTextDraft text))
+    KPaste text -> handlePaste app text
     KCtrl 'c' -> handleAbort app
     KCtrl 'd' -> pure app { appQuit = null (appDraft app) }
     KCtrl 'l' -> pure app { appDirty = True }
@@ -466,7 +500,7 @@ historyNext app =
 
 submitDraft :: App -> IO App
 submitDraft app
-  | all isSpace (appDraft app) = pure app
+  | all isSpace (appDraft app) && null (appAttachments app) = pure app
   | otherwise =
       let sent = app
             { appDraft = ""
@@ -502,8 +536,139 @@ sendSimple app command note = do
   _ <- sendCommand (appRpc app) command []
   pure app { appNote = Just note }
 
+-- | Send the prompt with its attachments folded in once: text chips and
+-- vision markers ride the message text, images ride the `images` array
+-- (rpc-surface §4: text block first, then image blocks).
 sendPrompt :: App -> String -> IO App
 sendPrompt app text = do
-  let fields = ("message", JStr text) : [("streamingBehavior", JStr "steer") | appStreaming app]
+  let attachments = appAttachments app
+      images = imageAttachments attachments
+      chips = [chip | ATextChip chip <- attachments, not (all isSpace chip)]
+      message = intercalate "\n" ([text | not (all isSpace text)] ++ chips ++ visionMarkers attachments)
+      fields =
+        ("message", JStr message)
+          : [("images", JArr (map imageJson images)) | not (null images)]
+          ++ [("streamingBehavior", JStr "steer") | appStreaming app]
   _ <- sendCommand (appRpc app) "prompt" fields
-  pure app
+  pure (appendUserOnce app message) { appAttachments = [] }
+
+appendUserOnce :: App -> String -> App
+appendUserOnce app message = case reverse (appEntries app) of
+  (EUser existing : _) | existing == message -> app
+  _ -> app { appEntries = appEntries app ++ [EUser message], appDirty = True, appScroll = 0 }
+
+imageJson :: ImageAttachment -> JValue
+imageJson image =
+  JObj
+    ( Map.fromList
+        [ ("type", JStr "image")
+        , ("data", JStr (iaData image))
+        , ("mimeType", JStr (iaMime image))
+        ]
+    )
+
+
+-- Attachments ----------------------------------------------------------------
+
+-- | Backspace on an empty draft removes the last attachment chip
+-- (alt+backspace arrives as ESC+DEL, which the key reader collapses to
+-- plain backspace, so the empty-draft guard is the disambiguator).
+removeLastAttachmentOrEdit :: App -> App
+removeLastAttachmentOrEdit app
+  | null (appDraft app)
+  , (attachment : reversedRest) <- reverse (appAttachments app) =
+      app { appAttachments = reverse reversedRest, appNote = Just (removedNote attachment), appDirty = True }
+  | otherwise = editDraft app backspaceDraft
+  where
+    removedNote attachment = case attachment of
+      AImage _ -> "image attachment removed"
+      ATextChip _ -> "text chip removed"
+
+-- | A bracketed paste becomes an attachment when it is an existing image
+-- file path (png/jpeg/webp/gif) or a long text paste (>10 lines or
+-- >1000 chars collapses into a text chip, omp's composer rule);
+-- everything else types into the draft.
+handlePaste :: App -> String -> IO App
+handlePaste app text
+  | Just path <- imagePathPaste text = do
+      loaded <- loadImageAttachment path
+      case loaded of
+        Just image ->
+          pure app
+            { appAttachments = appAttachments app ++ [AImage image]
+            , appNote = Nothing
+            , appDirty = True
+            }
+        Nothing -> pure (editDraft app (insertTextDraft text))
+  | length (lines text) > 10 || length text > 1000 =
+      pure app { appAttachments = appAttachments app ++ [ATextChip text], appDirty = True }
+  | otherwise = pure (editDraft app (insertTextDraft text))
+
+-- | The paste is an image path when it is one whitespace-free line whose
+-- extension names an image format; existence and bytes are checked at
+-- load time.
+imagePathPaste :: String -> Maybe FilePath
+imagePathPaste text = case words text of
+  [path] | Just _ <- imageExtension path -> Just path
+  _ -> Nothing
+
+imageExtension :: FilePath -> Maybe String
+imageExtension path = case [ext | ext <- imageExtensions, ext `isSuffixOf` path] of
+  (ext : _) -> Just ext
+  [] -> Nothing
+  where
+    imageExtensions = [".png", ".jpg", ".jpeg", ".webp", ".gif"]
+
+-- | Read the file as a base64 image attachment with dimensions sniffed
+-- from the header when the format makes them cheap (PNG, GIF). Nothing
+-- for a missing file or a read error: the paste falls back to text.
+loadImageAttachment :: FilePath -> IO (Maybe ImageAttachment)
+loadImageAttachment path = do
+  exists <- doesFileExist path
+  if not exists
+    then pure Nothing
+    else do
+      readResult <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+      pure $ case (readResult, imageExtension path) of
+        (Right bytes, Just ext) ->
+          let (width, height) = imageDimensions bytes
+          in Just
+              ImageAttachment
+                { iaData = encodeBase64 bytes
+                , iaMime = mimeOf ext
+                , iaWidth = width
+                , iaHeight = height
+                , iaPending = False
+                }
+        _ -> Nothing
+
+mimeOf :: String -> String
+mimeOf ext = case ext of
+  ".png" -> "image/png"
+  ".jpg" -> "image/jpeg"
+  ".jpeg" -> "image/jpeg"
+  ".webp" -> "image/webp"
+  ".gif" -> "image/gif"
+  _ -> "image/png"
+
+pngSignature :: BS.ByteString
+pngSignature = BS.pack [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+gifSignature :: BS.ByteString
+gifSignature = BS.pack [0x47, 0x49, 0x46]
+
+-- | PNG carries width/height big-endian at bytes 16-23 (IHDR payload);
+-- GIF little-endian at bytes 6-9; anything else stays unknown.
+imageDimensions :: BS.ByteString -> (Maybe Int, Maybe Int)
+imageDimensions bytes
+  | pngSignature `BS.isPrefixOf` bytes, BS.length bytes >= 24 =
+      (Just (bigEndian 16), Just (bigEndian 20))
+  | gifSignature `BS.isPrefixOf` bytes, BS.length bytes >= 10 =
+      (Just (littleEndian 6), Just (littleEndian 8))
+  | otherwise = (Nothing, Nothing)
+  where
+    bigEndian offset =
+      BS.foldl' (\acc byte -> acc * 256 + fromIntegral byte) 0 (BS.take 4 (BS.drop offset bytes))
+    littleEndian offset =
+      fromIntegral (BS.index bytes offset)
+        .|. shiftL (fromIntegral (BS.index bytes (offset + 1))) 8
